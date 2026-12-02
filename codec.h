@@ -178,6 +178,8 @@ private:
 
 
 public:
+    BOOLEAN SupportsPcSpeaker() { return (codec_quirks & HDA_QUIRK_ALC292_DELL_M4800) != 0; }
+    void SetPcSpeaker(UCHAR left, UCHAR right, BOOLEAN muteLeft, BOOLEAN muteRight);
     explicit HDA_Codec(BOOLEAN useSpdif, BOOLEAN useAltOut, UCHAR num, IAdapterCommon* adapter);
     ~HDA_Codec();
 

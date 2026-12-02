@@ -1,7 +1,8 @@
 /*****************************************************************************
  * minwave.h - HDA wave miniport private definitions
  *****************************************************************************
- * Copyright (c) 1997-1999 Microsoft Corporation. All Rights Reserved.
+ * Copyright (c) 1997-1999 Microsoft Corporation. (Later released under MIT License)
+ * Copyright 2025-2026 Drew Hoffman (Released under MIT License)
  */
 
 #ifndef _HDAWAVE_PRIVATE_H_
@@ -9,7 +10,6 @@
 
 #include "stdunk.h"
 #include "common.h"
-
 
 
 
@@ -36,18 +36,28 @@ private:
     PUCHAR              PortBase;                   // Base port address.
 
     ULONG               NotificationInterval;       // In milliseconds.
-    ULONG               SamplingFrequency;          // Frames per second.
+
+	//sample frequency moved to per-stream
 
     BOOLEAN             AllocatedCapture;           // Capture in use.
     BOOLEAN             AllocatedRender;            // Render in use.
-    BOOLEAN             Allocated8Bit;              // 8-bit DMA in use.
-    BOOLEAN             Allocated16Bit;             // 16-bit DMA in use.
 
-	PDMACHANNEL         DmaChannel; 
+	PDMACHANNEL         DmaChannelCapture;			// Bus Master DMA channel for input
+	PDMACHANNEL         DmaChannelRender;			// Bus Master DMA channel for output
 	PADAPTER_OBJECT     AdapterObject;
 
     PSERVICEGROUP       ServiceGroup;               // For notification.
-    KMUTEX              SampleRateSync;             // Sync for sample rate changes.
+	HDA_SETTINGS		Settings;					// Registry settings
+
+    //
+    // Dynamic topology descriptor members.
+    // Built at Init() time based on registry settings and OS version.
+    //
+    KSDATARANGE_AUDIO   DynPinDataRangesStream[1];
+    PKSDATARANGE        DynPinDataRangePointersStream[1];
+
+    PCPIN_DESCRIPTOR    DynMiniportPins[4];
+    PCFILTER_DESCRIPTOR DynFilterDescriptor;
 
     /*************************************************************************
      * CMiniportWaveCyclicHDA methods
@@ -55,20 +65,24 @@ private:
      * These are private member functions used internally by the object.  See
      * MINIPORT.CPP for specific descriptions.
      */
-    BOOLEAN ConfigureDevice
-    (
-        IN      ULONG   Interrupt,
-        IN      ULONG   DMA8Bit,
-        IN      ULONG   DMA16Bit
-    );
+
     NTSTATUS ProcessResources
     (
         IN      PRESOURCELIST   ResourceList
     );
+
+	NTSTATUS CreateDmaChannel
+	(	
+		IN     PRESOURCELIST   ResourceList,
+		IN     BOOLEAN		   Capture
+	);
+
     NTSTATUS ValidateFormat
     (
         IN      PKSDATAFORMAT   Format
     );
+
+    void BuildPinDataRanges();
 
 public:
     /*************************************************************************
@@ -112,13 +126,21 @@ class CMiniportWaveCyclicStreamHDA
     public CUnknown
 {
 private:
-    CMiniportWaveCyclicHDA *   Miniport;       // Miniport that created us.
+    CMiniportWaveCyclicHDA *    Miniport;       // Miniport that created us.
+
     ULONG                       Channel;        // Index into channel list.
-    BOOLEAN                     Capture;        // Capture or render.
-    BOOLEAN                     Format16Bit;    // 16- or 8-bit samples.
-    BOOLEAN                     FormatStereo;   // Two or one channel.
+
+	ULONG						FormatSampleRate; //in hz, 8000-48000 valid
+	USHORT						FormatBitDepth;	  //sample bit depth (only 8 or 16 bits valid)
+	USHORT						FormatChannels;   //number of channels (only 1-2 valid yet)
+	USHORT						BdlEntries;
+
     KSSTATE                     State;          // Stop, pause, run.
+
     PDMACHANNEL		            DmaChannel;     // DMA channel to use.
+	
+	BOOLEAN                     isCapture;      // Capture or render.
+	BOOLEAN						FormatDirty;
 	BOOLEAN                     StreamDescriptorValid; // Hardware stream descriptor is programmed.
     BOOLEAN                     RestoreInputMixer;  // Restore input mixer.
     UCHAR                       InputMixerLeft; // Cache for left input mixer.
@@ -153,20 +175,5 @@ public:
         OUT     PDMACHANNEL		            DmaChannel
     );
 };
-
-// Function for changing cacheability of allocated memory
-// You have to declare this yourself as it's not in the W2K headers
-
-typedef NTSTATUS (NTAPI *PFN_MM_SET_PAGE_ATTRIBUTES)(
-    IN PVOID Address,
-    IN SIZE_T Length,
-    IN ULONG CacheType
-);
-
-// Memory Caching Types for Win2k
-#define MM_NON_CACHED 0
-#define MM_CACHED     1
-#define MM_WRITE_COMBINED 2
-
 
 #endif

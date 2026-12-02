@@ -2,10 +2,38 @@
  * codec.h - Audio Codec object.
  *****************************************************************************
  * Copyright (c) 2026 Drew Hoffman
- * Released under MIT License
- * Code from BleskOS and Microsoft's driver samples used under MIT license. 
+ * Released under MIT License, see LICENSE file
+ * Code from BleskOS used under MIT license.
  *
+ * Quirks definitions from FreeBSD used under 2-Clause BSD license:
+ *
+ * Copyright (c) 2006 Stephane E. Potvin <sepotvin@videotron.ca>
+ * Copyright (c) 2006 Ariff Abdullah <ariff@FreeBSD.org>
+ * Copyright (c) 2008-2012 Alexander Motin <mav@FreeBSD.org>
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
  */
+
 
 #ifndef _CODEC_H_
 #define _CODEC_H_
@@ -40,7 +68,8 @@ typedef struct _HDA_OUTPUT_LIST {
 } HDA_OUTPUT_LIST;
 
 /*****************************************************************************
- * Constants
+ * Constants for HD Audio Codec
+ *****************************************************************************
  */
 
 // Widget types
@@ -75,38 +104,93 @@ typedef struct _HDA_OUTPUT_LIST {
 // Node types
 #define HDA_OUTPUT_NODE 0x1
 #define HDA_INPUT_NODE 0x2
+#define REALTEK_COEF_NODE 0x20
+
+// Definitions for Verb 0x707 (Set Pin Widget Control)
+#define PIN_CTL_IN_ENABLE		0x20
+#define PIN_CTL_OUT_ENABLE      0x40
+#define PIN_CTL_HP_ENABLE       0x80
+
+// Definitions for Verb 0xF1C (Pin Configuration Register)
+#define PIN_CFG_DEVICE_MASK     (0x0FU << 20)
+#define PIN_CFG_DEVICE_HP_OUT   (0x05U << 20)
+
+// Definitions for Parameter 0x0C (Pin Capabilities)
+#define PIN_CAP_HP_DRV          (1U << 3)
+#define PIN_CAP_VREF_50         (1U << 9)
+#define PIN_CAP_VREF_80         (1U << 12)
+#define PIN_CAP_VREF_100        (1U << 13)
+
+// VREF Selection Values (Bits [2:0] of Verb 0x707)
+#define VREF_HIZ                0x00
+#define VREF_50                 0x01
+#define VREF_80                 0x04
+#define VREF_100                0x05
+
+
+#define HDAA_GPIO_SHIFT(n)	(n * 3)
+#define HDAA_GPIO_MASK(n)	(0x7 << (n * 3))
+#define HDAA_GPIO_KEEP(n)	(0x0 << (n * 3))
+#define HDAA_GPIO_SET(n)	(0x1 << (n * 3))
+#define HDAA_GPIO_CLEAR(n)	(0x2 << (n * 3))
+#define HDAA_GPIO_DISABLE(n)	(0x3 << (n * 3))
+#define HDAA_GPIO_INPUT(n)	(0x4 << (n * 3))
 
 // Codec quirks
-#define HDA_QUIRK_ALC292_DELL_M4800 0x00000001
+#define HDA_QUIRK_ALC292_DELL_M4800  1
+#define HDA_QUIRK_EEEPC_701			(1 << 1)
+
+/* 9 - 25 = anything else */
+#define HDAA_QUIRK_SOFTPCMVOL	(1 << 9)
+#define HDAA_QUIRK_FIXEDRATE	(1 << 10)
+#define HDAA_QUIRK_FORCESTEREO	(1 << 11)
+#define HDAA_QUIRK_EAPDINV		(1 << 12)
+#define HDAA_QUIRK_SENSEINV		(1 << 14)
+
+/* 26 - 31 = vrefs */
+//Sets allowed voltage reference values for input/output pin widget
+#define HDAA_QUIRK_IVREF50		(1 << 26)
+#define HDAA_QUIRK_IVREF80		(1 << 27)
+#define HDAA_QUIRK_IVREF100		(1 << 28)
+#define HDAA_QUIRK_OVREF50		(1 << 29)
+#define HDAA_QUIRK_OVREF80		(1 << 30)
+#define HDAA_QUIRK_OVREF100		(1U << 31)
+
+#define HDAA_QUIRK_IVREF	(HDAA_QUIRK_IVREF50 | HDAA_QUIRK_IVREF80 | \
+						HDAA_QUIRK_IVREF100)
+#define HDAA_QUIRK_OVREF	(HDAA_QUIRK_OVREF50 | HDAA_QUIRK_OVREF80 | \
+						HDAA_QUIRK_OVREF100)
+#define HDAA_QUIRK_VREF		(HDAA_QUIRK_IVREF | HDAA_QUIRK_OVREF)
+
 
 // HDA verbs
-#define VERB_GET_PARAMETER            0xF00
-#define VERB_GET_CONN_LIST_ENTRY      0xF02
-#define VERB_GET_CONFIG_DEFAULT       0xF1C
-#define VERB_GET_SUBSYSTEM_ID         0xF20
-#define VERB_GET_PIN_SENSE            0xF09
-#define VERB_SET_PIN_WIDGET_CONTROL   0x707
-#define VERB_SET_EAPD_BTLENABLE       0x70C
+#define VERB_GET_PARAMETER			0xF00
+#define VERB_GET_CONN_LIST_ENTRY	0xF02
+#define VERB_GET_CONFIG_DEFAULT		0xF1C
+#define VERB_GET_SUBSYSTEM_ID		0xF20
+#define VERB_GET_PIN_SENSE			0xF09
+#define VERB_SET_PIN_WIDGET_CONTROL	0x707
+#define VERB_SET_EAPD_BTLENABLE		0x70C
 #define VERB_GET_CONN_LIST_LEN		0xF00
-#define AC_PAR_CONNLIST_LEN      0x0E
-#define VERB_SET_CONNECT_SEL 0x701
-#define VERB_GET_CONNECT_SEL 0xF01
-#define VERB_SET_COEF_INDEX   0x500
-#define VERB_GET_COEF_INDEX   0xD00
-#define VERB_SET_PROC_COEF    0x400
-#define VERB_GET_PROC_COEF    0xC00
+#define AC_PAR_CONNLIST_LEN			0x0E
+#define VERB_SET_CONNECT_SEL		0x701
+#define VERB_GET_CONNECT_SEL		0xF01
+#define VERB_SET_COEF_INDEX			0x500
+#define VERB_GET_COEF_INDEX			0xD00
+#define VERB_SET_PROC_COEF			0x400
+#define VERB_GET_PROC_COEF			0xC00
 #define VERB_GET_PIN_WIDGET_CONTROL 0xF07
 #define VERB_GET_EAPD_BTLENABLE     0xF0C
 #define VERB_GET_AMP_GAIN_MUTE      0xB00
 #define VERB_SET_AMP_GAIN_MUTE      0x300
 
 // Pin Widget Control bits
-#define PINCTL_OUT_EN                 0x40
-#define PINCTL_IN_EN                  0x20
+#define PINCTL_OUT_EN				0x40
+#define PINCTL_IN_EN				0x20
 
 // GET_PARAMETER id's
-#define AC_PAR_AUDIO_WIDGET_CAP       0x09
-#define AC_PAR_PIN_CAP                0x0C
+#define AC_PAR_AUDIO_WIDGET_CAP		0x09
+#define AC_PAR_PIN_CAP				0x0C
 
 // Widget caps helpers
 #define AC_WCAP_TYPE_SHIFT 20
@@ -116,7 +200,7 @@ typedef struct _HDA_OUTPUT_LIST {
 
 
 /*****************************************************************************
- * HDA_Codec
+ * HDA_Codec Class Definition
  *****************************************************************************
  * HD Audio Codec object for managing individual codec instances on the link.
  * Supports up to 16 codecs per HD Audio link as per the spec.
@@ -126,11 +210,15 @@ class HDA_Codec
 private:
     IAdapterCommon* pAdapter;           // Reference to parent adapter
     UCHAR codec_address;                // Codec address on the link (0-15)
+
     ULONG codec_id;                     // Codec vendor ID and device ID
-	ULONG codec_subsystem_id;             // Codec subsystem ID reported by the AFG
-	ULONG codec_quirks;                   // Hardware-specific initialization flags
+	ULONG codec_subsystem_id;           // Codec subsystem ID reported by the AFG
+	ULONG controller_subsystem_id;		// Controller subsys ID from PCI cfg space
+	ULONG codec_quirks;                 // Hardware-specific initialization flags
+
 	USHORT codec_ven;
 	USHORT codec_dev;
+
 	BOOLEAN isRealtek;					// Realtek codecs need different init order
     
     BOOLEAN useSpdif;                   // Use SPDIF flag
@@ -158,7 +246,7 @@ private:
 
     void ForcePinOut(ULONG pinNid, BOOLEAN enable);
     void ForceEapd(ULONG pinNid, BOOLEAN enable);
-    BOOLEAN IsHpPresent();
+
     void SwitchOutput(BOOLEAN hpPresent);
     void UnmutePinOutAmp(ULONG pinNid);
     void MutePinOutAmp(ULONG pinNid);   
@@ -166,12 +254,12 @@ private:
     void MutePinInAmp(ULONG pinNid, UCHAR inIndex); 
     void ForceConnSel(ULONG nid, UCHAR sel);
     //void WakeSpeakerPath();
-    ULONG ReadCoef(USHORT idx);
-    void WriteCoef(USHORT idx, USHORT val);
+    ULONG ReadCoef(USHORT node, USHORT idx);
+    void WriteCoef(USHORT node, USHORT idx, USHORT val);
     void ApplyAlc292HeadphoneMode();
 	BOOLEAN IsDockLineoutPresent();
     void SetOutAmpLR(ULONG nid, BOOLEAN mute, UCHAR gain);
-    //void ApplyEeeInit();
+    void ApplyEeeInit();
     //void ForcePlaybackChain();
     void UnmuteInAmp(ULONG nid, UCHAR inIndex, UCHAR gain);
     void UnmuteOutAmp(ULONG nid, UCHAR gain);
@@ -180,7 +268,7 @@ private:
 public:
     BOOLEAN SupportsPcSpeaker() { return (codec_quirks & HDA_QUIRK_ALC292_DELL_M4800) != 0; }
     void SetPcSpeaker(UCHAR left, UCHAR right, BOOLEAN muteLeft, BOOLEAN muteRight);
-    explicit HDA_Codec(BOOLEAN useSpdif, BOOLEAN useAltOut, UCHAR num, IAdapterCommon* adapter);
+    explicit HDA_Codec(BOOLEAN useSpdif, BOOLEAN useAltOut, UCHAR num, ULONG pci_sid, IAdapterCommon* adapter);
     ~HDA_Codec();
 
 	STDMETHODIMP_(NTSTATUS) InitializeCodec();
@@ -195,24 +283,40 @@ public:
 	STDMETHODIMP_(NTSTATUS) hda_initialize_audio_function_group(ULONG afg_node_number); 
 	STDMETHODIMP_(UCHAR) hda_get_node_type(ULONG node);
 	STDMETHODIMP_(ULONG) hda_get_node_connection_entries(ULONG node, ULONG connection_entries_number);
+
 	STDMETHODIMP_(NTSTATUS) hda_initialize_output_pin(ULONG pin_node_number, HDA_NODE_PATH& path);
 	STDMETHODIMP_(void) hda_initialize_audio_output(ULONG output_node_number, HDA_NODE_PATH& path);
 	STDMETHODIMP_(void) hda_initialize_audio_mixer(ULONG audio_mixer_node_number, HDA_NODE_PATH& path);
 	STDMETHODIMP_(void) hda_initialize_audio_selector(ULONG audio_selector_node_number, HDA_NODE_PATH& path);
+
 	STDMETHODIMP_(BOOLEAN) hda_is_headphone_connected(void);
+	STDMETHODIMP_(void) hda_check_headphone_connection_change(void);
+
 	STDMETHODIMP_(void) hda_set_volume(ULONG volume, UCHAR ch, BOOLEAN mute);
 	STDMETHODIMP_(void) hda_set_node_gain(ULONG node, ULONG node_type, ULONG capabilities, ULONG gain, UCHAR ch, BOOLEAN mute);
 
-	STDMETHODIMP_(void) hda_check_headphone_connection_change(void);
+	STDMETHODIMP_(UCHAR) hda_is_supported_channel_size(UCHAR size);
 	STDMETHODIMP_(UCHAR) hda_is_supported_sample_rate(ULONG sample_rate);
-	STDMETHODIMP_(void) hda_enable_pin_output(ULONG pin_node);
-	STDMETHODIMP_(void) hda_disable_pin_output(ULONG pin_node);
+	
+	STDMETHODIMP_(void) hda_enable_pin_input(ULONG pin_node, BOOLEAN is_microphone);
+	STDMETHODIMP_(void) hda_enable_pin_output(ULONG pin_node, BOOLEAN is_headphone);
+	STDMETHODIMP_(void) hda_disable_pin(ULONG pin_node);
+
 	STDMETHODIMP_(USHORT) hda_return_sound_data_format(ULONG sample_rate, ULONG channels, ULONG bits_per_sample);
-	STDMETHODIMP_(NTSTATUS) ProgramSampleRate(DWORD dwSampleRate);
+	STDMETHODIMP_(NTSTATUS) ProgramDataFormat(
+	IN  DWORD dwSampleRate,
+	IN  USHORT			Channels,
+	IN  USHORT			BitDepth,
+	IN  BOOLEAN         Input);
+
+	STDMETHODIMP_(void) shutdown(BOOLEAN down);
     
     // Accessors
     UCHAR GetCodecAddress() const { return codec_address; }
     ULONG GetCodecId() const { return codec_id; }
+    USHORT GetCodecVendorId() const { return codec_ven; }
+    USHORT GetCodecDeviceId() const { return codec_dev; }
+    ULONG GetCodecSubsystemId() const { return codec_subsystem_id; }
     BOOLEAN IsInitialized() const { return (BOOLEAN) (out_paths.count > 0); }
 };
 

@@ -8,11 +8,10 @@
  *
  */
 
-/*
- * THIS IS A BIT BROKEN FOR NOW.  IT USES A SINGLETON OBJECT FOR WHICH THERE
- * IS ONLY ONE INSTANCE PER DRIVER.  THIS MEANS THERE CAN ONLY ONE CARD
- * SUPPORTED IN ANY GIVEN MACHINE.  THIS WILL BE FIXED.
- */
+ /*
+  * Each HDA controller instance gets its own CAdapterCommon object.
+  * Multiple HDA controllers (e.g. onboard audio + dGPU HDMI) are supported.
+  */
 
 #ifndef _COMMON_H_
 #define _COMMON_H_
@@ -22,10 +21,11 @@
 #include "portcls.h"
 #include "DMusicKS.h"
 
-//get less debug prints
-#define DEBUG_LEVEL DEBUGLVL_TERSE
+//level for debug prints: blab > verbose > terse > none
+#define DEBUG_LEVEL DEBUGLVL_VERBOSE
 #include "ksdebug.h"
 #include "debug.h"
+#include "registry.h"
 
 /*****************************************************************************
  * Constants
@@ -34,7 +34,7 @@
 //
 // DSP/DMA constants
 // 
-#define MAXLEN_DMA_BUFFER       0x20000 //128kb
+#define MAXLEN_DMA_BUFFER       0x20000 //128k
 
 
 //
@@ -101,20 +101,9 @@
 //
 #define MIXBIT_MIC_AGC          0
 
-//
-// MPU401 ports
-//
-#define MPU401_REG_STATUS   0x01    // Status register
-#define MPU401_DRR          0x40    // Output ready (for command or data)
-#define MPU401_DSR          0x80    // Input ready (for data)
-
-#define MPU401_REG_DATA     0x00    // Data in
-#define MPU401_REG_COMMAND  0x01    // Commands
-#define MPU401_CMD_RESET    0xFF    // Reset command
-#define MPU401_CMD_UART     0x3F    // Switch to UART mod
 
 /*****************************************************************************
- * Defines for HD Audio
+ * Defines for HD Audio Controller
  *****************************************************************************/
 
 // Communication types
@@ -123,7 +112,15 @@
 #define HDA_CORB_RIRB 2
 #define HDA_PIO 3
 
+//base registers of the nth output stream
 #define HDA_STREAMBASE(n) ((0x80+(0x20*n)))
+
+// Stream tags:
+// number from 1-15 (0 is invalid)
+// only using 1 of each type of stream for now
+#define HDA_INPUT_STREAM_TAG		1
+#define HDA_OUTPUT_STREAM_TAG		5
+
 #define SDCTL_RUN 0x2
 #define SDCTL_IE 0x10
 
@@ -148,12 +145,23 @@
 #define NVIDIA_HDA_TRANSREG_ADDR 0x4e
 #define NVIDIA_HDA_ENABLE_COHBITS 0x0f
 
-typedef struct _REG_BOOL_SETTING
-{
-    PCWSTR   ValueName;     // Registry value name under \Settings
-    BOOLEAN* Variable;      // Storage location to write into
-    BOOLEAN  DefaultValue;  // Value used if registry entry is missing/invalid
-} REG_BOOL_SETTING;
+#define BDLE_FLAG_IOC  0x01
+
+// Standard HD Audio BDL Entry layout (16 bytes)
+typedef struct _HDA_BDL_ENTRY {
+    ULONG AddressLow;
+    ULONG AddressHigh;
+    ULONG LengthBytes;
+    ULONG Flags; // Bit 0 = Interrupt on Completion (IOC)
+} HDA_BDL_ENTRY, *PHDA_BDL_ENTRY;
+
+#define HDA_BDL_IOC_ENABLE          0x00000001UL
+#define HDA_MAX_BDL_ENTRIES         256
+#define HDA_BDL_SIZE				(HDA_MAX_BDL_ENTRIES * sizeof(HDA_BDL_ENTRY))
+#define HDA_BYTES_PER_PAGE          4096
+
+#define HDA_ALIGNMENT_REQUIREMENT   256 
+//spec says 128 but vmware wants buffer start on 256 byte boundary sometimes
 
 typedef struct
 {
@@ -201,6 +209,7 @@ DECLARE_INTERFACE_(IAdapterCommon,IUnknown)
     STDMETHOD_(PINTERRUPTSYNC,GetInterruptSync)
     (   THIS
     )   PURE;
+
 	STDMETHOD_(PDEVICE_DESCRIPTION,GetDeviceDescription)
     (   THIS
     )   PURE;
@@ -222,9 +231,12 @@ DECLARE_INTERFACE_(IAdapterCommon,IUnknown)
     (   THIS
     )   PURE;
 
-	STDMETHOD_(NTSTATUS,ProgramSampleRate)
+	STDMETHOD_(NTSTATUS,ProgramDataFormat)
     (   THIS_
-        IN  DWORD           dwSampleRate
+        IN  DWORD           dwSampleRate,
+		IN  USHORT			Channels,
+		IN  USHORT			BitDepth,
+		IN  BOOLEAN			Input
     )   PURE;
 
 	STDMETHOD_(UCHAR,hda_is_supported_sample_rate)
@@ -233,25 +245,41 @@ DECLARE_INTERFACE_(IAdapterCommon,IUnknown)
     )   PURE;
 
 	STDMETHOD_(void,hda_start_sound)
-    (   THIS
+    (   THIS_
+		IN      BOOLEAN In
     )   PURE;
 
 	STDMETHOD_(void,hda_stop_sound)
-    (   THIS
+    (   THIS_
+		IN      BOOLEAN In
     )   PURE;
 
 	STDMETHOD_(NTSTATUS,hda_stop_stream)
-    (   THIS
+    (   THIS_
+		IN      BOOLEAN In
     )   PURE;
 
 	STDMETHOD_(ULONG,hda_get_actual_stream_position)
-    (   THIS
+    (   THIS_
+		IN      BOOLEAN In
     )   PURE;
 
 	STDMETHOD_(NTSTATUS,hda_setup_stream_descriptor)
     (   THIS_
-        IN      PDMACHANNEL DmaChannel
+        IN  PDMACHANNEL DmaChannel,
+		IN  USHORT  entries,
+		IN      BOOLEAN In
     )   PURE;
+	
+	STDMETHOD_(USHORT,hda_setup_bdl)
+    (   THIS_
+		PDMACHANNEL    DmaChannel, 
+		BOOLEAN        in,
+		ULONG          sample_rate,
+		USHORT         bit_depth,
+		USHORT         channels,
+		ULONG          target_interval_ms
+	)   PURE;
 
     STDMETHOD_(void,MixerRegWrite)
     (   THIS_
@@ -285,6 +313,10 @@ DECLARE_INTERFACE_(IAdapterCommon,IUnknown)
     (   THIS
     )   PURE;
 
+	STDMETHOD_(HDA_SETTINGS,GetSettings)
+    (   THIS
+    )   PURE;
+
 	STDMETHOD_(ULONG,hda_send_verb)
 	(   THIS_
         IN      ULONG    codec,
@@ -297,6 +329,14 @@ DECLARE_INTERFACE_(IAdapterCommon,IUnknown)
     (   THIS_
         IN      PVOID Destination,
         IN      ULONG ByteCount
+    )   PURE;
+
+	STDMETHOD_(NTSTATUS,StartJackPolling)
+    (   THIS
+    )   PURE;
+
+	STDMETHOD_(VOID,StopJackPolling)
+    (   THIS
     )   PURE;
 };
 

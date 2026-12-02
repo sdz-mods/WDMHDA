@@ -13,19 +13,15 @@
 #include "stdunk.h"
 #include "common.h"
 #include "codec.h"
-
+#include "registry.h"
+#include <wchar.h>
 
 #define STR_MODULENAME "HDACommon: "
 
-#define BDLE_FLAG_IOC  0x01
 
-typedef struct _BDLE {
-    ULONG64 Address;
-    ULONG   Length;
-    ULONG   Flags;
-} BDLE;
 
-#define HDA_COMMON_BUFFER_ALIGNMENT 128
+//Functions for common buffers
+#define HDA_COMMON_BUFFER_ALIGNMENT 256 //must be power of 2
 
 typedef struct _HDA_DMA_COMMON_BUFFER {
 	volatile PULONG AlignedVirtualAddress;
@@ -43,6 +39,11 @@ ResetCommonBufferDescriptor(
 	OUT PHDA_DMA_COMMON_BUFFER Buffer
 );
 
+/*
+ * Allocates Common Buffer to a COMMON_BUFFER struct
+ * Allocates extra space to guarantee alignment
+ * then returns an aligned window within that space for use
+ */
 static
 NTSTATUS
 AllocateAlignedCommonBuffer(
@@ -56,23 +57,28 @@ AllocateAlignedCommonBuffer(
 	PHYSICAL_ADDRESS rawLogicalAddress;
 	PVOID rawVirtualAddress;
 	ULONG rawLength;
-
+	
+	//validate parameters
 	if (!DmaAdapter || !Buffer || Alignment == 0 || (Alignment & (Alignment - 1)) != 0) {
 		return STATUS_INVALID_PARAMETER;
 	}
 
 	ResetCommonBufferDescriptor(Buffer);
 	rawLength = BufferLength + (Alignment - 1);
+
+	//allocate buffer with extra room
 	rawVirtualAddress = DmaAdapter->DmaOperations->AllocateCommonBuffer(
 		DmaAdapter,
 		rawLength,
 		&rawLogicalAddress,
 		FALSE);
-
+	
+	//confirm we got anything at all
 	if (!rawVirtualAddress || rawLogicalAddress.QuadPart == 0) {
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-
+	
+	//create the aligned offsets
 	alignedOffset = (ULONG_PTR)((Alignment - (rawLogicalAddress.QuadPart & (Alignment - 1))) & (Alignment - 1));
 	Buffer->AlignedVirtualAddress = (PULONG)((PUCHAR)rawVirtualAddress + alignedOffset);
 	Buffer->AlignedLogicalAddress.QuadPart = rawLogicalAddress.QuadPart + alignedOffset;
@@ -100,18 +106,16 @@ AllocateAlignedCommonBuffer(
 	return STATUS_SUCCESS;
 }
 
-static
-VOID
-ResetCommonBufferDescriptor(
+//clear a COMMON_BUFFER struct
+static VOID ResetCommonBufferDescriptor(
 	OUT PHDA_DMA_COMMON_BUFFER Buffer
 )
 {
 	RtlZeroMemory(Buffer, sizeof(HDA_DMA_COMMON_BUFFER));
 }
 
-static
-VOID
-FreeAlignedCommonBuffer(
+//free a COMMON_BUFFER struct
+static VOID FreeAlignedCommonBuffer(
 	IN PDMA_ADAPTER DmaAdapter,
 	IN OUT PHDA_DMA_COMMON_BUFFER Buffer
 )
@@ -130,7 +134,6 @@ FreeAlignedCommonBuffer(
 	ResetCommonBufferDescriptor(Buffer);
 }
 
-#define CHUNK_SIZE 1792 //100ms of 44khz 16bit stereo rounded up to nearest 128b
 
 /*****************************************************************************
  * CAdapterCommon
@@ -152,8 +155,14 @@ private:
 	PDEVICE_DESCRIPTION pDeviceDescription;
 	
 	//PCI IDs
+	ULONG pci_id;
 	USHORT pci_ven;
 	USHORT pci_dev;
+	
+	ULONG pci_sid;
+	USHORT pci_ssid;
+	USHORT pci_svid;
+
 	PUCHAR pConfigMem;
 	USHORT codec_ven;
 	USHORT codec_dev;
@@ -161,29 +170,29 @@ private:
 	// MMIO registers
 	volatile PUCHAR m_pHDARegisters;     
 	PUCHAR Base;
+
+	//TODO: find everything that assumes an output stream base
     USHORT InputStreamBase;
     USHORT OutputStreamBase;
 
-	// CORB/RIRB buffers
-	// need to be in different 4k pages
+	// CORB/RIRB buffers for commands to/from codec
+	// Must be in different 4k pages
 	HDA_DMA_COMMON_BUFFER RirbBuffer;
-
     HDA_DMA_COMMON_BUFFER CorbBuffer;
-
-	HDA_DMA_COMMON_BUFFER BdlBuffer;
+	
+	//Buffer Description Lists for stream engines
+	HDA_DMA_COMMON_BUFFER InputBdl;
+	HDA_DMA_COMMON_BUFFER OutputBdl;
 
 	HDA_DMA_COMMON_BUFFER DmaPosBuffer;
 	ULONG bad_dpos_count;
-
-    // Output buffer information
-    PULONG OutputBufferList;
-	PVOID BufVirtualAddress;
-	PHYSICAL_ADDRESS BufLogicalAddress;
 
 	UCHAR interrupt;
 	ULONG memLength;
 	UCHAR codecNumber;
 	UCHAR nSDO;
+
+	UCHAR FirstInputStream;
 	UCHAR FirstOutputStream;
 	USHORT statests;
 
@@ -194,6 +203,8 @@ private:
 
 	ULONG debug_kludge;
 
+	HDA_SETTINGS Settings; //registry settings for this device instance
+
 	// Codec array - packed array of initialized codecs (not sparse)
 	HDA_Codec* pCodecs[16];
 	UCHAR codecCount;  // Number of actually initialized codecs
@@ -202,6 +213,7 @@ private:
     BOOLEAN m_bCORBInitialized;  // CORB initialized flag
     BOOLEAN m_bRIRBInitialized;  // RIRB initialized flag
     PDEVICE_OBJECT m_pDeviceObject;     // Device object used for registry access.
+    PDEVICE_OBJECT m_pPDO;              // Physical Device Object for PCI bus access.
     DEVICE_POWER_STATE m_PowerState;    // Current power state of the device.
 
     PINTERRUPTSYNC          m_pInterruptSync;
@@ -231,6 +243,10 @@ private:
     BOOLEAN AdapterISR
     (   void
     );
+	STDMETHODIMP_(NTSTATUS) TryInitializeCodecSlot(
+		IN UCHAR codec_number,
+		IN PCSTR interfaceName
+	);
 	STDMETHODIMP_(NTSTATUS) ReadWriteConfigSpace(
     IN PDEVICE_OBJECT  DeviceObject,
     IN ULONG  ReadOrWrite,  // 0 for read, 1 for write
@@ -238,16 +254,17 @@ private:
     IN ULONG  Offset,
     IN ULONG  Length
     );
+
 	STDMETHODIMP_(NTSTATUS) WriteConfigSpaceByte(UCHAR offset, UCHAR andByte, UCHAR orByte);
 	STDMETHODIMP_(NTSTATUS) WriteConfigSpaceWord(UCHAR offset, USHORT andWord, USHORT orWord);
-	STDMETHODIMP_(BOOLEAN) ReadRegistryBoolean(
-    IN  PCWSTR   ValueName,
-    IN  BOOLEAN  DefaultValue
+
+	//Registry manipulation
+	STDMETHODIMP_(NTSTATUS) WriteHardwareIdsToRegistry(
+		IN HDA_Codec* Codec
 	);
-	STDMETHODIMP_(NTSTATUS) TryInitializeCodecSlot(
-		IN UCHAR codec_number,
-		IN PCSTR interfaceName
-	);
+
+	//registry functions moved to registry.cpp
+
 	STDMETHODIMP_(NTSTATUS) StartJackPolling (void);
 	STDMETHODIMP_(VOID) StopJackPolling (void);
 
@@ -259,6 +276,15 @@ private:
 	);
 	static STDMETHODIMP_(VOID) JackPollWorker(PVOID Context);
 
+	STDMETHODIMP_(USHORT) hda_setup_bdl(
+		PDMACHANNEL    DmaChannel, 
+		BOOLEAN        in,
+		ULONG          sample_rate,
+		USHORT         bit_depth,
+		USHORT         channels,
+		ULONG          target_interval_ms
+	);
+
 
 public:
     DECLARE_STD_UNKNOWN();
@@ -268,6 +294,8 @@ public:
     /*****************************************************************************
      * IAdapterCommon methods
      */
+
+
     STDMETHODIMP_(NTSTATUS) Init
     (
         IN      PRESOURCELIST   ResourceList,
@@ -294,7 +322,7 @@ public:
     (   void
     );
 	STDMETHODIMP_(NTSTATUS) hda_stop_stream
-    (   void
+    (   BOOLEAN In
     );
     STDMETHODIMP_(void) MixerRegWrite
     (
@@ -318,9 +346,14 @@ public:
     (   void
     );
 
-	STDMETHODIMP_(NTSTATUS) ProgramSampleRate
+	STDMETHODIMP_(HDA_SETTINGS) GetSettings (void);
+
+	STDMETHODIMP_(NTSTATUS) ProgramDataFormat
     (
-        IN  DWORD dwSampleRate
+        IN  DWORD   dwSampleRate,
+		IN  USHORT  Channels,
+		IN  USHORT  BitDepth,
+		IN  BOOLEAN Input
     );
 
 
@@ -329,20 +362,26 @@ public:
 	STDMETHODIMP_(ULONG)	hda_send_verb(ULONG codec, ULONG node, ULONG verb, ULONG command);
 	static ULONG SendVerb(CAdapterCommon* pAdapter, ULONG codec, ULONG node, ULONG verb, ULONG command);
 	STDMETHODIMP_(PULONG)	get_bdl_mem(void);
-	STDMETHODIMP_(ULONG)	hda_get_actual_stream_position(void);
+	STDMETHODIMP_(ULONG)	hda_get_actual_stream_position(IN BOOLEAN In);
 	STDMETHODIMP_(UCHAR)	hda_get_node_type(ULONG codec, ULONG node);
 	STDMETHODIMP_(ULONG)	hda_get_node_connection_entries(ULONG codec, ULONG node, ULONG connection_entries_number);
 	STDMETHODIMP_(BOOLEAN)	hda_is_headphone_connected (void);
 	STDMETHODIMP_(void)		hda_set_volume(ULONG volume, UCHAR ch, BOOLEAN mute);
-	STDMETHODIMP_(void)		hda_start_sound (void);
-	STDMETHODIMP_(void)		hda_stop_sound (void);
+	STDMETHODIMP_(void)		hda_start_sound (IN BOOLEAN In);
+	STDMETHODIMP_(void)		hda_stop_sound (IN BOOLEAN In);
 
 	STDMETHODIMP_(void)		hda_check_headphone_connection_change(void);
 	STDMETHODIMP_(UCHAR)	hda_is_supported_sample_rate(ULONG sample_rate);
 	STDMETHODIMP_(void)		hda_enable_pin_output(ULONG codec, ULONG pin_node);
 	STDMETHODIMP_(void)		hda_disable_pin_output(ULONG codec, ULONG pin_node);
-	STDMETHODIMP_(NTSTATUS)	hda_setup_stream_descriptor(PDMACHANNEL DmaChannel);
-	STDMETHODIMP_(USHORT)	hda_return_sound_data_format(ULONG sample_rate, ULONG channels, ULONG bits_per_sample);
+	STDMETHODIMP_(NTSTATUS)	hda_setup_stream_descriptor(
+		PDMACHANNEL DmaChannel,
+		IN  USHORT  entries, 
+		IN  BOOLEAN in
+		);
+
+	STDMETHODIMP_(USHORT)	hda_return_sound_data_format(
+		ULONG sample_rate, ULONG channels, ULONG bits_per_sample);
 	
 	STDMETHODIMP_(UCHAR)	readUCHAR(USHORT reg);
     STDMETHODIMP_(void)		writeUCHAR(USHORT reg, UCHAR value);
@@ -418,26 +457,6 @@ MIXERSETTING DefaultMixerSettings[] =
     { L"RightBass",       DSP_MIX_BASSIDX_R,          0x80 },
 };
 
-//driver settings via registry keys
-static BOOLEAN skipControllerReset;
-static BOOLEAN skipCodecReset;
-static BOOLEAN useAltOut;
-static BOOLEAN useSPDIF;
-static BOOLEAN useDisabledPins;
-static BOOLEAN useDmaPos;
-static BOOLEAN forcePioMode;
-
-static REG_BOOL_SETTING g_BooleanSettings[] =
-{
-    { L"SkipControllerReset", &skipControllerReset, FALSE },
-    { L"SkipCodecReset",      &skipCodecReset,      FALSE },
-    { L"UseAltOut",           &useAltOut,           FALSE },
-    { L"UseSPDIF",            &useSPDIF,            TRUE  },
-    { L"UseDisabledPins",     &useDisabledPins,     FALSE },
-    { L"UseDmaPos",           &useDmaPos,           FALSE },
-	{ L"ForcePioMode",        &forcePioMode,        FALSE },
-};
-
 
 #pragma code_seg("PAGE")
 
@@ -446,6 +465,7 @@ static REG_BOOL_SETTING g_BooleanSettings[] =
  *****************************************************************************
  * Create a new adapter common object.
  */
+
 NTSTATUS
 NewAdapterCommon
 (
@@ -468,8 +488,6 @@ NewAdapterCommon
         PADAPTERCOMMON
     );
 }   
- 
-	ULONG BdlSize = 256 * 16; //256 entries, 16 bytes each
 
 /*****************************************************************************
  * CAdapterCommon::Init()
@@ -477,8 +495,7 @@ NewAdapterCommon
  * Initialize an adapter common object.
  */
 NTSTATUS
-CAdapterCommon::
-Init
+CAdapterCommon::Init
 (
     IN      PRESOURCELIST   ResourceList,
     IN      PDEVICE_OBJECT  DeviceObject,
@@ -488,8 +505,8 @@ Init
     PAGED_CODE();
 
     ASSERT(ResourceList);
-    ASSERT(DeviceObject != NULL);
-	ASSERT(PDO != NULL);
+    ASSERT(DeviceObject);
+	ASSERT(PDO);
 
 	NTSTATUS ntStatus = STATUS_SUCCESS;
 	PHYSICAL_ADDRESS physAddr = {0};
@@ -501,12 +518,12 @@ Init
 	JackPollWorkQueued = 0;
 	JackPollTimerStarted = FALSE;
 
-	//Make sure cache line size set in device object is >= 128 byte for alignment reasons
+	//Make sure cache line size set in FDO device object matches HDA requirement
     DOUT(DBG_SYSINFO, ("Initial FDO align was %d", 
 				DeviceObject -> AlignmentRequirement));
 
-	if (DeviceObject -> AlignmentRequirement < FILE_128_BYTE_ALIGNMENT) {
-		DeviceObject -> AlignmentRequirement = FILE_128_BYTE_ALIGNMENT;
+	if (DeviceObject -> AlignmentRequirement < FILE_256_BYTE_ALIGNMENT) {
+		DeviceObject -> AlignmentRequirement = FILE_256_BYTE_ALIGNMENT;
 		    DOUT(DBG_SYSINFO, ("Adjusted it to %d", 
 				DeviceObject -> AlignmentRequirement));
 	}
@@ -515,6 +532,7 @@ Init
     // Save the device object
     //
     m_pDeviceObject = DeviceObject;
+    m_pPDO = PDO;
 
 	//init mutex & spin lock protecting the communication to the codec
 	ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
@@ -523,16 +541,12 @@ Init
 
 	ResetCommonBufferDescriptor(&RirbBuffer);
 	ResetCommonBufferDescriptor(&CorbBuffer);
-	ResetCommonBufferDescriptor(&BdlBuffer);
+	ResetCommonBufferDescriptor(&InputBdl);
+	ResetCommonBufferDescriptor(&OutputBdl);
 	ResetCommonBufferDescriptor(&DmaPosBuffer);
 	
-	//Read settings from registry
-	
-	for (i = 0; i < ARRAY_COUNT(g_BooleanSettings); ++i){
-		*g_BooleanSettings[i].Variable =
-            ReadRegistryBoolean(g_BooleanSettings[i].ValueName, 
-			g_BooleanSettings[i].DefaultValue);
-    }
+	//Read settings from registry	
+	Settings = Registry::ReadSettings(DeviceObject);
 
 	// Check for SSE2 / CLFLUSH support
 	ULONG edx_feat;
@@ -546,7 +560,7 @@ Init
 	g_bHasClFlush = (edx_feat & (1 << 19)) != 0;
 	
 	if (! g_bHasClFlush){
-		DOUT(DBG_ERROR,("SSE2 instructions not detected, cache flushes will not work!"));
+		DbgPrint("SSE2 instructions not detected, cache flushes will not work!\n");
 	}
 
 	// Initialize codec array
@@ -557,11 +571,8 @@ Init
 
 	//send an IRP asking the bus driver to read all of configspace
 	//asking the PnP Config manager does NOT work since we're still in the middle of StartDevice()
-	
-	ULONG pci_ven = 0;
-	ULONG pci_dev = 0;
-	memLength = 0;
 
+	memLength = 0;
 	
 	pConfigMem = (PUCHAR)ExAllocatePoolWithTag(NonPagedPool, 256,'gfcP');
 	if (!pConfigMem) {
@@ -577,14 +588,25 @@ Init
 
 	if (!NT_SUCCESS (ntStatus)){
 		DbgPrint( "\nPCI Configspace Read Failed! 0x%X\n", ntStatus);
+		ExFreePool(pConfigMem);
+		pConfigMem = NULL;
         return ntStatus;
-	} else {
-		PUSHORT pConfigMemS = (PUSHORT)pConfigMem;
-		//VID and PID are first 2 words of configspace
-		pci_ven = (USHORT)pConfigMemS[0];
-		pci_dev = (USHORT)pConfigMemS[1];
-		DbgPrint( "\nHDA Controller: VID:0x%04X PID:0x%04X : ", pci_ven, pci_dev);
 	}
+
+	PUSHORT pConfigMemS = (PUSHORT)pConfigMem;
+	PULONG  pConfigMemD = (PULONG) pConfigMem;
+
+	//VID and PID are first 2 words of configspace
+	pci_id = (ULONG) pConfigMemD[0];
+	pci_ven = (USHORT) pConfigMemS[0];
+	pci_dev = (USHORT) pConfigMemS[1];
+	
+	//Subsystem and Sybsystem Vendor are at 0xB(Dword) or 0x2c(Byte)
+	pci_sid = (ULONG) pConfigMemD[0xB];
+	pci_ssid = (USHORT)(pci_sid >> 16);
+	pci_svid = (USHORT)(pci_sid & 0xFFFF);
+
+	DbgPrint( "\nHDA Controller:  VID:0x%04X  PID:0x%04X ", pci_ven, pci_dev);
 
 	USHORT tmp;
 	
@@ -593,7 +615,7 @@ Init
 		case 0x15AD: //VMWare
 			DbgPrint( "VMWare\n");
 			//force PIO mode because VMWare works better like this
-			forcePioMode = true;
+			Settings.forcePioMode = TRUE;
 			break;
 		case 0x1002: //ATI
 		case 0x1022: //AMD
@@ -745,9 +767,14 @@ Init
 			DbgPrint( "unknown or no special patches\n");
 			break;
 	}
-	//Set TCSEL (offset 44h in config space, lowest 3 bits) to 0 on some hardware to avoid crackling/static.
-	//the Watlers and MPXPlay drivers set this byte on all but ATI controllers
-	//I'm not sure if class 0 is the highest or lowest priority. some hardware defaults to traffic class 7
+	// Set TCSEL (offset 44h in config space, lowest 3 bits) to 0 
+	// to avoid crackling/static on some hardware.
+	// the Watlers and MPXPlay drivers set this byte on all but ATI controllers
+
+	// Traffic class 0 is the default "best effort" priority
+	// but is the only one guaranteed to be set up on non PCIe aware OSes.
+	// some HDA hardware defaults to traffic class 7
+
 	if(pci_ven != 0x1002){
 		ntStatus = WriteConfigSpaceByte(0x44, 0xf8, 0x0);
 	}
@@ -757,15 +784,9 @@ Init
         //return ntStatus; //is failure fatal? i dont think so
 	}
 
+	DbgPrint( "     Subsystem: SSID:0x%04X SVID:0x%04X\n\n", pci_ssid, pci_svid);
 
-	//there may be multiple instances of this driver loaded at once
-	//on systems with HDMI display audio support for instance
-	//but it should be one driver object per HDA controller.
-	//which may access multiple codecs
-	//for now only sending 1 output audio stream to all
-
-    //
-    //Get the memory base address for the HDA controller registers. 
+    // Get the memory base address for the HDA controller registers. 
     // note we only want the first BAR
 	// on Skylake and newer mobile chipsets,
 	// there is a DSP interface at BAR2 for Intel Smart Sound Technology
@@ -829,7 +850,9 @@ Init
 	DOUT( DBG_SYSINFO, ("Version: %d.%d", readUCHAR(0x03), readUCHAR(0x02) ));
 
 	//offsets for stream engines
-	InputStreamBase = (0x80);
+	FirstInputStream = 0;
+	InputStreamBase = HDA_STREAMBASE(FirstInputStream);
+
 	UCHAR numCaptureStreams = ((caps >> 8) & 0xF);
 	UCHAR numPlaybackStreams = ((caps >> 12) & 0xf);
 	if(!numCaptureStreams && !numPlaybackStreams){
@@ -889,7 +912,7 @@ Init
 	pDeviceDescription -> Dma64BitAddresses = is64OK; //it might. doesnt matter to win98
 	pDeviceDescription -> DmaChannel		= 0;
 	pDeviceDescription -> InterfaceType		= PCIBus; //assumed to be cache-coherent
-	pDeviceDescription -> MaximumLength		= BdlSize + 4096 + 8192;
+	pDeviceDescription -> MaximumLength		= (HDA_BDL_SIZE * 2) + 4096 + 8192;
 
 	//number of "map registers" doesn't matter at all here, but i need somewhere to put it
 	ULONG nMapRegisters = 0;
@@ -901,7 +924,8 @@ Init
 
 	DOUT(DBG_SYSINFO, ("Map Registers = %d", nMapRegisters));
 
-	//now we call the AllocateCommonBuffer function pointer in that struct
+	//now we call the AllocateCommonBuffer function
+	//pointed to by the DMA_Adapter struct
 	
 	//Allocate RIRB
 	ntStatus = AllocateAlignedCommonBuffer(
@@ -916,23 +940,12 @@ Init
 	}
 
 	DOUT(DBG_SYSINFO, ("RIRB Virt Addr = 0x%X,", RirbBuffer.AlignedVirtualAddress));
-	DOUT(DBG_SYSINFO, ("RIRB Phys Addr = 0x%X,", RirbBuffer.AlignedLogicalAddress));
-
-	if (!RirbBuffer.AlignedVirtualAddress) {
-		DOUT(DBG_ERROR, ("Couldn't map virt RIRB Space"));
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	if (RirbBuffer.AlignedLogicalAddress.QuadPart == 0) {
-		DOUT(DBG_ERROR, ("Couldn't map phys RIRB Space"));
-		return STATUS_NO_MEMORY;
-	}
+	DOUT(DBG_SYSINFO, ("RIRB Phys Addr = 0x%X,", RirbBuffer.AlignedLogicalAddress.QuadPart));
 
 	if (is64OK == FALSE) {
-		ASSERT(RirbBuffer.AlignedLogicalAddress.HighPart == 0);
+		if ( RirbBuffer.AlignedLogicalAddress.HighPart != 0)
+			return STATUS_INVALID_PARAMETER;
 	}
-
-	//check 128-byte alignment of what we received
-	ASSERT( (RirbBuffer.AlignedLogicalAddress.LowPart & 0x7F) == 0);
 
 	//allocate CORB
 	ntStatus = AllocateAlignedCommonBuffer(
@@ -947,47 +960,45 @@ Init
 	}
 
 	DOUT(DBG_SYSINFO, ("Corb Virt Addr = 0x%X,", CorbBuffer.AlignedVirtualAddress));
-	DOUT(DBG_SYSINFO, ("Corb Phys Addr = 0x%X,", CorbBuffer.AlignedLogicalAddress));
-
-	if (!CorbBuffer.AlignedVirtualAddress) {
-		DOUT(DBG_ERROR, ("Couldn't map virt Corb Space"));
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	if (CorbBuffer.AlignedLogicalAddress.QuadPart == 0) {
-		DOUT(DBG_ERROR, ("Couldn't map phys Corb Space"));
-		return STATUS_NO_MEMORY;
-	}
+	DOUT(DBG_SYSINFO, ("Corb Phys Addr = 0x%X,", CorbBuffer.AlignedLogicalAddress.QuadPart));
 
 	if (is64OK == FALSE) {
-		ASSERT(CorbBuffer.AlignedLogicalAddress.HighPart == 0);
+		if ( CorbBuffer.AlignedLogicalAddress.HighPart != 0)
+			return STATUS_INVALID_PARAMETER;
 	}
 
-	//check 128-byte alignment of what we received
-	ASSERT( (CorbBuffer.AlignedLogicalAddress.LowPart & 0x7F) == 0);
-
-	//allocate BDL
+	//allocate input BDL
 	ntStatus = AllocateAlignedCommonBuffer(
 		DMA_Adapter,
-		BdlSize,
+		HDA_BDL_SIZE,
 		HDA_COMMON_BUFFER_ALIGNMENT,
-		&BdlBuffer);
+		&InputBdl);
 
 	if (!NT_SUCCESS(ntStatus)) {
 		DOUT(DBG_ERROR, ("Couldn't allocate aligned BDL Space (status 0x%X)", ntStatus));
 		return ntStatus;
 	}
 
-	if (!BdlBuffer.AlignedVirtualAddress) {
-		DOUT(DBG_ERROR, ("Couldn't map virt BDL Space"));
-		return STATUS_BUFFER_TOO_SMALL;
+	if (is64OK == FALSE) {
+		if ( InputBdl.AlignedLogicalAddress.HighPart != 0)
+			return STATUS_INVALID_PARAMETER;
 	}
-	if (BdlBuffer.AlignedLogicalAddress.QuadPart == 0) {
-		DOUT(DBG_ERROR, ("Couldn't map phys BDL Space"));
-		return STATUS_NO_MEMORY;
+
+	//allocate output BDL
+	ntStatus = AllocateAlignedCommonBuffer(
+		DMA_Adapter,
+		HDA_BDL_SIZE,
+		HDA_COMMON_BUFFER_ALIGNMENT,
+		&OutputBdl);
+
+	if (!NT_SUCCESS(ntStatus)) {
+		DOUT(DBG_ERROR, ("Couldn't allocate aligned BDL Space (status 0x%X)", ntStatus));
+		return ntStatus;
 	}
 
 	if (is64OK == FALSE) {
-		ASSERT(BdlBuffer.AlignedLogicalAddress.HighPart == 0);
+		if ( OutputBdl.AlignedLogicalAddress.HighPart != 0)
+			return STATUS_INVALID_PARAMETER;
 	}
 
 	//allocate DMA Position Buffer
@@ -1002,26 +1013,12 @@ Init
 		return ntStatus;
 	}
 
-	if (!DmaPosBuffer.AlignedVirtualAddress) {
-		DOUT(DBG_ERROR, ("Couldn't map virt DMA Position Buffer"));
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	if (DmaPosBuffer.AlignedLogicalAddress.QuadPart == 0) {
-		DOUT(DBG_ERROR, ("Couldn't map phys DMA Position Buffer"));
-		return STATUS_NO_MEMORY;
-	}
-
 	if (is64OK == FALSE) {
-		ASSERT(DmaPosBuffer.AlignedLogicalAddress.HighPart == 0);
-	}
-	
-	if (!NT_SUCCESS (ntStatus)){
-		DbgPrint( "\nBuffer Mapping Failed! 0x%X\n", ntStatus);
-        return ntStatus;
+		if ( DmaPosBuffer.AlignedLogicalAddress.HighPart != 0)
+			return STATUS_INVALID_PARAMETER;
 	}
 
-
-	// Not mapping an audio buffer yet, the Wave miniport creates that.
+	// Not mapping an audio buffer here, the Wave miniport creates that.
 
 	//
     // Reset the controller and init registers
@@ -1078,12 +1075,7 @@ Init
 		return ntStatus;
 	}
 
-	ntStatus = StartJackPolling();
-	if (!NT_SUCCESS(ntStatus)) {
-		DbgPrint("Headphone polling failed: 0x%X\n", ntStatus);
-	}
-	
-
+	// Jack polling is deferred until a stream is created in minwave.cpp
 	DbgPrint("Init Finished Successfully!\n");
     return ntStatus;
 }
@@ -1099,14 +1091,34 @@ CAdapterCommon::
 )
 {
     PAGED_CODE();
+	UCHAR i;
 
     _DbgPrintF(DEBUGLVL_VERBOSE,("[CAdapterCommon::~CAdapterCommon]"));
 
-	//At least try to stop the stream before destruction
-	hda_stop_stream ();
+	//At least try to stop all streams before destruction
+
+	hda_stop_stream (TRUE);
+	hda_stop_stream (FALSE);
+	
+	//put all codecs in shutdown
+	for (i = 0; i < codecCount; i++) {
+		if(pCodecs[i] != NULL){
+			pCodecs[i]->shutdown(TRUE);
+		}
+	}
+
 	StopJackPolling();
+
+	// Prevent the ISR from accessing codecs, DMA buffers, or MMIO during teardown.
+    if (m_pInterruptSync)
+    {
+        m_pInterruptSync->Disconnect();
+        m_pInterruptSync->Release();
+        m_pInterruptSync = NULL;
+    }
+
 	//Delete all initialized codec objects (packed in pCodecs[0..codecCount-1])
-	for (UCHAR i = 0; i < codecCount; i++) {
+	for (i = 0; i < codecCount; i++) {
 		if (pCodecs[i] != NULL) {
 			delete pCodecs[i];
 			pCodecs[i] = NULL;
@@ -1120,14 +1132,22 @@ CAdapterCommon::
 		DOUT (DBG_PRINT, ("freeing rirb buffer"));
 		FreeAlignedCommonBuffer(DMA_Adapter, &RirbBuffer);
 	}
+
 	if((CorbBuffer.RawVirtualAddress != NULL) && (DMA_Adapter != NULL)){
 		DOUT (DBG_PRINT, ("freeing Corb buffer"));
 		FreeAlignedCommonBuffer(DMA_Adapter, &CorbBuffer);
 	}
-	if((BdlBuffer.RawVirtualAddress != NULL) && (DMA_Adapter != NULL)){
+
+	if((InputBdl.RawVirtualAddress != NULL) && (DMA_Adapter != NULL)){
 		DOUT (DBG_PRINT, ("freeing Bdl buffer"));
-		FreeAlignedCommonBuffer(DMA_Adapter, &BdlBuffer);
+		FreeAlignedCommonBuffer(DMA_Adapter, &InputBdl);
 	}
+
+	if((OutputBdl.RawVirtualAddress != NULL) && (DMA_Adapter != NULL)){
+		DOUT (DBG_PRINT, ("freeing Bdl buffer"));
+		FreeAlignedCommonBuffer(DMA_Adapter, &OutputBdl);
+	}
+
 	if((DmaPosBuffer.RawVirtualAddress != NULL) && (DMA_Adapter != NULL)){
 		DOUT (DBG_PRINT, ("freeing Dma buffer"));
 		FreeAlignedCommonBuffer(DMA_Adapter, &DmaPosBuffer);
@@ -1154,11 +1174,6 @@ CAdapterCommon::
 		m_pHDARegisters = NULL; // Ensure the pointer is set to NULL after unmapping
 	}
 
-    if (m_pInterruptSync)
-    {
-        m_pInterruptSync->Disconnect();
-        m_pInterruptSync->Release();
-    }
     if (m_pPortWave)
     {
         m_pPortWave->Release();
@@ -1336,7 +1351,7 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::InitHDAController (void)
 	//maybe skip controller reset if flag is set and there's
 	//already a codec in statests
 
-	if ((statests != 0) && skipControllerReset) {
+	if ((statests != 0) && Settings.skipControllerReset) {
 		DOUT(DBG_SYSINFO, ("Skipping reset"));
 	} else {
 		
@@ -1412,7 +1427,7 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::InitHDAController (void)
 	//also other codecs can show up later with docking.
 	//would need to enable WAKEEN interrupts (register 0x0C) to handle later additions
 
-	if (forcePioMode){
+	if (Settings.forcePioMode){
 		goto hda_use_pio_interface;
 	}
  
@@ -1545,7 +1560,7 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::InitHDAController (void)
 		writeULONG (0x74, 0);
 	}
 
-	if (useDmaPos){
+	if (Settings.useDmaPos){
 		// turn on dma position transfer
 		writeULONG (0x70, DmaPosBuffer.AlignedLogicalAddress.LowPart | 0x1);
 	}
@@ -1584,8 +1599,14 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::InitHDAController (void)
 	//check codecs enumerated in STATESTS first if available
 
 	//TODO: rewrite without the gotos!
-	if(statests == 0)
-		goto blind_probe;
+	if(statests == 0) {
+		if (Settings.allowBlindProbe) {
+			goto blind_probe;
+		} else {
+			DOUT (DBG_SYSINFO, ("STATESTS reported 0 codecs and AllowBlindProbe is 0, trying PIO"));
+			goto hda_use_pio_interface;
+		}
+	}
 	
 	DOUT (DBG_SYSINFO, ("Probing codecs found in STATESTS with CORB/RIRB"));
 	statestsCodecCandidates = 0;
@@ -1605,6 +1626,11 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::InitHDAController (void)
 		DOUT (DBG_SYSINFO, ("Initialized %d codecs", codecCount));
 		return STATUS_SUCCESS;
     }
+
+	if (!Settings.allowBlindProbe) {
+		DOUT (DBG_SYSINFO, ("No codecs initialized from STATESTS, skipping blind probe on CORB/RIRB"));
+		goto hda_use_pio_interface;
+	}
 
 blind_probe:
 
@@ -1680,7 +1706,12 @@ hda_use_pio_interface:
 		}
 	}
 
-	//Otherwise probe codecs blindly
+	//Otherwise probe codecs blindly if allowed
+	if (!Settings.allowBlindProbe) {
+		DOUT (DBG_SYSINFO, ("Skipping blind probe on PIO (AllowBlindProbe is 0)"));
+		return STATUS_UNSUCCESSFUL;
+	}
+
 	DOUT (DBG_SYSINFO, ("Probing codecs by PIO blind"));
 	for (codec_number = 0; codec_number < 16; codec_number++) {
 		
@@ -1724,10 +1755,15 @@ CAdapterCommon::TryInitializeCodecSlot(
 	}
 
 	DOUT (DBG_SYSINFO, ("HDA: Codec %d VID/PID: %08X %s communication interface", codec_number, codec_id, interfaceName));
+	
+	//TODO: arrow anti-pattern
 
 	//create and initialize codec object and pack into array
 	if (codecCount < ARRAY_COUNT(pCodecs)) {
-		HDA_Codec* pCodec = new(NonPagedPool) HDA_Codec(useSPDIF, useAltOut, codec_number, this);
+
+		HDA_Codec* pCodec = 
+			new(NonPagedPool) HDA_Codec(Settings.useSPDIF, Settings.useAltOut, codec_number, pci_sid, this);
+
 		if (pCodec) {
 			pCodecs[codecCount++] = pCodec;
 			NTSTATUS status = pCodec->InitializeCodec();
@@ -1738,6 +1774,12 @@ CAdapterCommon::TryInitializeCodecSlot(
 				delete pCodec;
 				return STATUS_UNSUCCESSFUL;
 			} else {
+				NTSTATUS registryStatus = WriteHardwareIdsToRegistry(pCodec);
+				if (!NT_SUCCESS(registryStatus)) {
+					DOUT(DBG_ERROR, (
+						"Unable to save HDA hardware IDs to the device registry key: 0x%08X",
+						registryStatus));
+				}
 				return status;
 			}
 		} else {
@@ -1748,86 +1790,87 @@ CAdapterCommon::TryInitializeCodecSlot(
 }
 
 
-// Reads any Boolean value from the Registry Settings key.
-// If nonexistent, returns DefaultValue
-STDMETHODIMP_(BOOLEAN)
-CAdapterCommon::ReadRegistryBoolean(
-    IN  PCWSTR   ValueName,
-    IN  BOOLEAN  DefaultValue
-	)
+
+/*****************************************************************************
+ * CAdapterCommon::WriteHardwareIdsToRegistry
+ *
+ * Records controller IDs in the device key and codec IDs below
+ * \Codecs\<codec address>\<codec ID>.  The address level provides a stable
+ * location for a codec if the enumeration order changes.
+ *****************************************************************************/
+STDMETHODIMP_(NTSTATUS)
+CAdapterCommon::WriteHardwareIdsToRegistry(
+	IN HDA_Codec* Codec
+)
 {
-    PAGED_CODE();
+	PREGISTRYKEY DeviceKey = NULL;
+	PREGISTRYKEY CodecsKey = NULL;
+	PREGISTRYKEY CodecAddressKey = NULL;
+	PREGISTRYKEY CodecKey = NULL;
+	ULONG Disposition;
+	NTSTATUS Status;
+	WCHAR CodecIdName[9];
+	WCHAR CodecAddressName[3];
 
-    PREGISTRYKEY   DriverKey   = NULL;
-    PREGISTRYKEY   SettingsKey = NULL;
-    UNICODE_STRING KeyName;
-    ULONG          Disposition;
-    NTSTATUS       Status;
-    BOOLEAN        Result = DefaultValue;
+	if (Codec == NULL) {
+		return STATUS_INVALID_PARAMETER;
+	}
+	
+	//Device Key is under HKLM\Enum\PCI\<device ID string>
+	Status = Registry::OpenDeviceKey(&DeviceKey, m_pDeviceObject, TRUE, KEY_ALL_ACCESS);
+	if (!NT_SUCCESS(Status)) {
+		goto Exit;
+	}
+	
+	//write controller ven, dev, susbystem IDs;
+	//already in the device key as the device string though
+	Status = Registry::WriteDword(DeviceKey, L"ControllerVendorId", pci_ven);
+	if (!NT_SUCCESS(Status)) goto Exit;
+	Status = Registry::WriteDword(DeviceKey, L"ControllerDeviceId", pci_dev);
+	if (!NT_SUCCESS(Status)) goto Exit;
+	Status = Registry::WriteDword(DeviceKey, L"ControllerSubsystemId", pci_sid);
+	if (!NT_SUCCESS(Status)) goto Exit;
 
-	const ULONG AllocSize =
-    sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(DWORD);
+	Status = Registry::OpenSubKey(DeviceKey, L"Codecs", KEY_ALL_ACCESS, &CodecsKey, &Disposition);
+	if (!NT_SUCCESS(Status)) {
+		goto Exit;
+	}
+	
+	//codec IDs are saved in subtree Codecs\<codec address on bus>\<codec vendor and device ID>
+	//like Codecs\01\10EC15AD
 
-    PKEY_VALUE_PARTIAL_INFORMATION Info =
-        (PKEY_VALUE_PARTIAL_INFORMATION)
-            ExAllocatePool(PagedPool, AllocSize);
+	_snwprintf(CodecAddressName, ARRAY_COUNT(CodecAddressName), L"%02X", Codec->GetCodecAddress());
+	CodecAddressName[ARRAY_COUNT(CodecAddressName) - 1] = L'\0';
+	Status = Registry::OpenSubKey(CodecsKey, CodecAddressName, KEY_ALL_ACCESS, &CodecAddressKey, &Disposition);
+	if (!NT_SUCCESS(Status)) {
+		goto Exit;
+	}
 
-	Status = PcNewRegistryKey( &DriverKey,               // IRegistryKey
-                               NULL,                     // OuterUnknown
-                               DriverRegistryKey,        // Registry key type
-                               KEY_READ,				 // Access flags
-                               m_pDeviceObject,          // Device object
-                               NULL,                     // Subdevice
-                               NULL,                     // ObjectAttributes
-                               0,                        // Create options
-                               NULL );                   // Disposition
+	_snwprintf(CodecIdName, ARRAY_COUNT(CodecIdName), L"%08X", Codec->GetCodecId());
+	CodecIdName[ARRAY_COUNT(CodecIdName) - 1] = L'\0';
+	Status = Registry::OpenSubKey(CodecAddressKey, CodecIdName, KEY_ALL_ACCESS, &CodecKey, &Disposition);
+	if (!NT_SUCCESS(Status)) {
+		goto Exit;
+	}
+	
+	//write codec's vendor, device, & subsystem IDs.
+	//Todo: Log more topology info and read config verb overrides back
+	Status = Registry::WriteDword(CodecKey, L"VendorId", Codec->GetCodecVendorId());
+	if (!NT_SUCCESS(Status)) goto Exit;
+	Status = Registry::WriteDword(CodecKey, L"DeviceId", Codec->GetCodecDeviceId());
+	if (!NT_SUCCESS(Status)) goto Exit;
+	Status = Registry::WriteDword(CodecKey, L"SubsystemId", Codec->GetCodecSubsystemId());
 
-    if (!NT_SUCCESS(Status))
-        goto Exit;
-
-    RtlInitUnicodeString(&KeyName, L"Settings");
-
-    Status = DriverKey->NewSubKey(
-        &SettingsKey,
-        NULL,
-        KEY_READ,
-        &KeyName,
-        REG_OPTION_NON_VOLATILE,
-        &Disposition
-    );
-    if (!NT_SUCCESS(Status))
-        goto Exit;
-
-    if (!Info)
-        goto Exit;
-
-    RtlInitUnicodeString(&KeyName, ValueName);
-
-    Status = SettingsKey->QueryValueKey(
-        &KeyName,
-        KeyValuePartialInformation,
-        Info,
-        AllocSize,
-        &Disposition
-    );
-
-    if (NT_SUCCESS(Status) &&
-        Info->DataLength >= sizeof(BYTE))
-    {
-        Result = (*(PBYTE)Info->Data) ? TRUE : FALSE;
-    }
-
-    ExFreePool(Info);
-
-Exit:
-    if (SettingsKey) SettingsKey->Release();
-    if (DriverKey)   DriverKey->Release();
-
-    return Result;
+Exit: //cleanup
+	if (CodecKey) CodecKey->Release();
+	if (CodecAddressKey) CodecAddressKey->Release();
+	if (CodecsKey) CodecsKey->Release();
+	if (DeviceKey) DeviceKey->Release();
+	return Status;
 }
 
 
-//***End of pageable code!***
+//***End of pageable code!********************************************************
 //everything above this must have PAGED_CODE ();
 #pragma code_seg() 
 
@@ -1988,8 +2031,9 @@ MixerRegWrite
 )
 {
 
-	DOUT (DBG_PRINT, ("[CAdapterCommon::MixerRegWrite]"));
-	DOUT (DBG_PRINT, ("trying to write %d to %d", Value, index));
+	//DOUT (DBG_PRINT, ("[CAdapterCommon::MixerRegWrite]"));
+	//DOUT (DBG_PRINT, ("trying to write %d to %d", Value, index));
+
     if (index >= DSP_MIX_MAXREGS) return;
     if (index == DSP_MIX_PCSPEAKER_GAIN && Value > 23) Value = 23;
     if (index == DSP_MIX_PCSPEAKER_MUTE) Value = Value ? 1 : 0;
@@ -2039,8 +2083,8 @@ MixerRegRead
     IN      BYTE    Index
 )
 {
-	DOUT (DBG_PRINT, ("[CAdapterCommon::MixerRegRead]"));
-	DOUT (DBG_PRINT, ("read from mixer reg %d: %d", Index, MixerSettings[Index]));
+	//DOUT (DBG_PRINT, ("[CAdapterCommon::MixerRegRead]"));
+	//DOUT (DBG_PRINT, ("read from mixer reg %d: %d", Index, MixerSettings[Index]));
 
     if(Index < DSP_MIX_MAXREGS)
     {
@@ -2106,7 +2150,9 @@ HDA_INTERRUPT_TYPE CAdapterCommon::AcknowledgeIRQ()
 					writeUCHAR(HDA_STREAMBASE(stream) + 3, sdsts);
 
 					// If this is not a stream we manage, quiesce it
-					if (stream != FirstOutputStream) {
+					if (   (stream != FirstOutputStream) 
+						&& (stream != FirstInputStream) ) {
+
 						UCHAR ctl = readUCHAR(HDA_STREAMBASE(stream) + 0);
 						ctl &= ~(SDCTL_RUN | SDCTL_IE);
 						writeUCHAR(HDA_STREAMBASE(stream) + 0, ctl);
@@ -2167,7 +2213,9 @@ ResetController(void)
 
 	DOUT (DBG_PRINT, ("[CAdapterCommon::ResetController]"));
 
-	ntStatus = hda_stop_stream();
+	hda_stop_stream(TRUE);
+
+	hda_stop_stream(FALSE);
 
 	ntStatus = InitHDAController();
 
@@ -2185,42 +2233,22 @@ RestoreMixerSettingsFromRegistry
 (   void
 )
 {
-    PREGISTRYKEY    DriverKey;
-    PREGISTRYKEY    SettingsKey;
+    PREGISTRYKEY    DriverKey = NULL;
+    PREGISTRYKEY    SettingsKey = NULL;
 
     _DbgPrintF(DEBUGLVL_VERBOSE,("[RestoreMixerSettingsFromRegistry]"));
     
-    // open the driver registry key
-    NTSTATUS ntStatus = PcNewRegistryKey( &DriverKey,               // IRegistryKey
-                                          NULL,                     // OuterUnknown
-                                          DriverRegistryKey,        // Registry key type
-                                          KEY_ALL_ACCESS,           // Access flags
-                                          m_pDeviceObject,          // Device object
-                                          NULL,                     // Subdevice
-                                          NULL,                     // ObjectAttributes
-                                          0,                        // Create options
-                                          NULL );                   // Disposition
+    NTSTATUS ntStatus = Registry::OpenDeviceKey(
+		&DriverKey, m_pDeviceObject, FALSE, KEY_ALL_ACCESS);
+
     if(NT_SUCCESS(ntStatus))
     {
-        UNICODE_STRING  KeyName;
         ULONG           Disposition;
-        
-        // make a unicode strong for the subkey name
-        RtlInitUnicodeString( &KeyName, L"Settings" );
 
-
-
-        // open the settings subkey
-        ntStatus = DriverKey->NewSubKey( &SettingsKey,              // Subkey
-                                         NULL,                      // OuterUnknown
-                                         KEY_ALL_ACCESS,            // Access flags
-                                         &KeyName,                  // Subkey name
-                                         REG_OPTION_NON_VOLATILE,   // Create options
-                                         &Disposition );
+        ntStatus = Registry::OpenSubKey(DriverKey, L"Settings", KEY_ALL_ACCESS,
+                                      &SettingsKey, &Disposition);
         if(NT_SUCCESS(ntStatus))
         {
-            ULONG   ResultLength;
-
             if(Disposition == REG_CREATED_NEW_KEY)
             {
                 // copy default settings
@@ -2231,52 +2259,16 @@ RestoreMixerSettingsFromRegistry
                 }
             } else
             {
-                // allocate data to hold key info
-                PVOID KeyInfo = ExAllocatePool(PagedPool, sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(DWORD));
-                if(NULL != KeyInfo)
+                for(UINT i = 0; i < SIZEOF_ARRAY(DefaultMixerSettings); i++)
                 {
-                    // loop through all mixer settings
-                    for(UINT i = 0; i < SIZEOF_ARRAY(DefaultMixerSettings); i++)
-                    {
-                        // init key name
-                        RtlInitUnicodeString( &KeyName, DefaultMixerSettings[i].KeyName );
-        
-                        // query the value key
-                        ntStatus = SettingsKey->QueryValueKey( &KeyName,
-                                                               KeyValuePartialInformation,
-                                                               KeyInfo,
-                                                               sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(DWORD),
-                                                               &ResultLength );
-                        if(NT_SUCCESS(ntStatus))
-                        {
-                            PKEY_VALUE_PARTIAL_INFORMATION PartialInfo = PKEY_VALUE_PARTIAL_INFORMATION(KeyInfo);
-    
-                            if(PartialInfo->DataLength == sizeof(DWORD))
-                            {
-                                // set mixer register to registry value
-                                MixerRegWrite( DefaultMixerSettings[i].RegisterIndex,
-                                               BYTE(*(PDWORD(PartialInfo->Data))) );
-                            }
-                        } else
-                        {
-                            // if key access failed, set to default
-                            MixerRegWrite( DefaultMixerSettings[i].RegisterIndex,
-                                           DefaultMixerSettings[i].RegisterSetting );
-                        }
+                    ULONG Value;
+                    ntStatus = Registry::ReadDword(SettingsKey, DefaultMixerSettings[i].KeyName, &Value);
+                    if (NT_SUCCESS(ntStatus)) {
+                        MixerRegWrite(DefaultMixerSettings[i].RegisterIndex, BYTE(Value));
+                    } else {
+                        MixerRegWrite(DefaultMixerSettings[i].RegisterIndex,
+                                      DefaultMixerSettings[i].RegisterSetting);
                     }
-    
-                    // free the key info
-                    ExFreePool(KeyInfo);
-                } else
-                {
-                    // copy default settings
-                    for(ULONG i = 0; i < SIZEOF_ARRAY(DefaultMixerSettings); i++)
-                    {
-                        MixerRegWrite( DefaultMixerSettings[i].RegisterIndex,
-                                       DefaultMixerSettings[i].RegisterSetting );
-                    }
-
-                    ntStatus = STATUS_INSUFFICIENT_RESOURCES;
                 }
             }
 
@@ -2303,8 +2295,8 @@ SaveMixerSettingsToRegistry
 (   void
 )
 {
-    PREGISTRYKEY    DriverKey;
-    PREGISTRYKEY    SettingsKey;
+    PREGISTRYKEY    DriverKey = NULL;
+    PREGISTRYKEY    SettingsKey = NULL;
 
     _DbgPrintF(DEBUGLVL_VERBOSE,("[SaveMixerSettingsToRegistry]"));
 
@@ -2312,53 +2304,27 @@ SaveMixerSettingsToRegistry
 		return STATUS_UNSUCCESSFUL;
 	}
     
-    // open the driver registry key
-    NTSTATUS ntStatus = PcNewRegistryKey( &DriverKey,               // IRegistryKey
-                                          NULL,                     // OuterUnknown
-                                          DriverRegistryKey,        // Registry key type
-                                          KEY_ALL_ACCESS,           // Access flags
-                                          m_pDeviceObject,          // Device object
-                                          NULL,                     // Subdevice
-                                          NULL,                     // ObjectAttributes
-                                          0,                        // Create options
-                                          NULL );                   // Disposition
+    NTSTATUS ntStatus = Registry::OpenDeviceKey(&DriverKey, m_pDeviceObject, FALSE, KEY_ALL_ACCESS);
     if(! NT_SUCCESS(ntStatus) || DriverKey == NULL) {
 		return STATUS_UNSUCCESSFUL;
     }
-    UNICODE_STRING  KeyName;
-        
-    // make a unicode strong for the subkey name
-    RtlInitUnicodeString( &KeyName, L"Settings" );
-
-    // open the settings subkey
-    ntStatus = DriverKey->NewSubKey( &SettingsKey,              // Subkey
-                                     NULL,                      // OuterUnknown
-                                     KEY_ALL_ACCESS,            // Access flags
-                                     &KeyName,                  // Subkey name
-                                     REG_OPTION_NON_VOLATILE,   // Create options
-                                     NULL );
+    ntStatus = Registry::OpenSubKey(DriverKey, L"Settings", KEY_ALL_ACCESS,
+                                  &SettingsKey, NULL);
     if(! NT_SUCCESS(ntStatus) || SettingsKey == NULL) {
-		return STATUS_UNSUCCESSFUL;
 		DriverKey->Release();
+		return STATUS_UNSUCCESSFUL;
 	}
     // loop through all mixer settings
     for(UINT i = 0; i < SIZEOF_ARRAY(DefaultMixerSettings); i++) {
-        // init key name
-        RtlInitUnicodeString( &KeyName, DefaultMixerSettings[i].KeyName );
-
 		//ignore out of bounds mixer settings
 		ULONG reg = DefaultMixerSettings[i].RegisterIndex;
-		if (reg >= SIZEOF_ARRAY(MixerSettings)){
+		if (reg >= DSP_MIX_MAXREGS){
 			DOUT (DBG_ERROR, ("Out of bounds mixer setting! %d",reg));
 			continue;
 		}
 
-        // set the key
-        DWORD KeyValue = DWORD(MixerSettings[reg]);
-        ntStatus = SettingsKey->SetValueKey( &KeyName,                 // Key name
-                                             REG_DWORD,                // Key type
-                                             PVOID(&KeyValue),
-                                             sizeof(DWORD) );
+        ntStatus = Registry::WriteDword(SettingsKey, DefaultMixerSettings[i].KeyName,
+                                      ULONG(MixerSettings[reg]));
         if(!NT_SUCCESS(ntStatus)) {
 			break;
         }
@@ -2373,40 +2339,61 @@ SaveMixerSettingsToRegistry
     return ntStatus;
 }
 
+STDMETHODIMP_(HDA_SETTINGS) CAdapterCommon::GetSettings (void) {
+		return Settings;
+}
+
 /*****************************************************************************
- * CAdapterCommon::ProgramSampleRate
+ * CAdapterCommon::ProgramDataFormat
  *****************************************************************************
- * Programs the sample rate for all outputs. 
+ * Programs the sample rate & parameters for an input or output stream 
  * If the rate cannot be programmed, the routine returns STATUS_UNSUCCESSFUL.
  */
-STDMETHODIMP_(NTSTATUS) CAdapterCommon::ProgramSampleRate
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::ProgramDataFormat
 (
-    IN  DWORD           dwSampleRate
-	//Currently always stereo 16-bit, the KMixer can upconvert mono/8bit
+    IN  DWORD           dwSampleRate,
+	IN  USHORT			Channels,
+	IN  USHORT			BitDepth,
+	IN  BOOLEAN         Input
 )
 {
     PAGED_CODE ();
 
 	ULONG status = 0;
+	DOUT (DBG_PRINT, ("[CAdapterCommon::ProgramDataFormat]"));
+	DOUT (DBG_PRINT, ("rate:%d ch:%d bitdepth:%d %s",
+		dwSampleRate, Channels, BitDepth, Input ? "Input" : "Output"));
 
+	//validate parameters
+	if(dwSampleRate < 8000){
+		DOUT (DBG_PRINT, ("bad rate"));
+		return STATUS_UNSUCCESSFUL;
+	}
+	if((Channels == 0) || (Channels > 2)){
+		DOUT (DBG_PRINT, ("bad channels"));
+		return STATUS_UNSUCCESSFUL;
+	}
+	if( (BitDepth != 8) && (BitDepth != 16) && (BitDepth != 32)){
+		DOUT (DBG_PRINT, ("bad bit depth"));
+		return STATUS_UNSUCCESSFUL;
+	}
 	//set sample rate on all codecs
 
-    DOUT (DBG_PRINT, ("[CAdapterCommon::ProgramSampleRate]"));
 	for (int i = 0; i < codecCount; i++) {
 		if (pCodecs[i] != NULL) {
-			status = pCodecs[i]->ProgramSampleRate(dwSampleRate);
+			status = pCodecs[i]->ProgramDataFormat(dwSampleRate, Channels, BitDepth, Input);
 			if(!NT_SUCCESS(status))
 				return status;
 		}
 	}
 	// if that's ok, set stream data format
-	writeUSHORT(OutputStreamBase + 0x12, 
-		hda_return_sound_data_format(dwSampleRate, 2, 16));
+	USHORT StreamBase = Input ? InputStreamBase : OutputStreamBase;
+	writeUSHORT( StreamBase + 0x12, 
+		hda_return_sound_data_format(dwSampleRate, Channels, BitDepth));
 
-	// todo: adjust size of BDL chunks based on samplerate.
-	// output gets crunchy if rate is set too low for the irq frequency
-    
     DOUT (DBG_VSR, ("Samplerate changed to %d.", dwSampleRate));
+
+	// Size of BDL buffer chunks has to be changed by rebuilding the stream descriptor
 
     return STATUS_SUCCESS;
 }
@@ -2448,7 +2435,16 @@ PowerChangeState
                 // property accesses and when to permit the driver from accessing the hardware.
 
 				//Re-init the codec if coming from D2 or D3
+
 				if((ULONG(m_PowerState)-ULONG(PowerDeviceD0)) >= 2){
+
+					//take codecs out of shutdown
+					for (i = 0; i < codecCount; i++) {
+						if(pCodecs[i] != NULL){
+							pCodecs[i]->shutdown(FALSE);
+						}
+					}
+
 					InitHDAController();
 				}
 
@@ -2462,25 +2458,53 @@ PowerChangeState
                     }
                 }
 
+				m_PowerState = NewState.DeviceState;
+                break;
+
             case PowerDeviceD1:
                 // This sleep state is the lowest latency sleep state with respect to the
                 // latency time required to return to D0.  The driver can still access
                 // the hardware in this state if desired.  If the driver is not being used
                 // an inactivity timer in portcls will place the driver in this state after
                 // a timeout period controllable via the registry.
+				m_PowerState = NewState.DeviceState;
+				_DbgPrintF(DEBUGLVL_VERBOSE,("  Entering D%d",ULONG(m_PowerState)-ULONG(PowerDeviceD0)));
+                break;
                 
             case PowerDeviceD2:
                 // This is a medium latency sleep state.  In this state the device driver
                 // cannot assume that it can touch the hardware so any accesses need to be
                 // cached and the hardware restored upon entering D0 (or D1 conceivably).
+
+				//TODO: actually put the hardware into a lower power state here
+
+				//put all codecs in shutdown (not ok to touch the hardware)
+				for (i = 0; i < codecCount; i++) {
+					if(pCodecs[i] != NULL){
+						pCodecs[i]->shutdown(TRUE);
+					}
+				}
+
+				m_PowerState = NewState.DeviceState;
+				_DbgPrintF(DEBUGLVL_VERBOSE,("  Entering D%d",ULONG(m_PowerState)-ULONG(PowerDeviceD0)));
+				break;
                 
             case PowerDeviceD3:
                 // This is a full hibernation state and is the longest latency sleep state.
                 // The driver cannot access the hardware in this state and must cache any
                 // hardware accesses and restore the hardware upon returning to D0 (or D1).
+
+				//TODO: actually put the hardware into a lower power state here
                 
                 // Save the new state.
                 m_PowerState = NewState.DeviceState;
+
+				//put all codecs in shutdown (not ok to touch the hardware)
+				for (i = 0; i < codecCount; i++) {
+					if(pCodecs[i] != NULL){
+						pCodecs[i]->shutdown(TRUE);
+					}
+				}
 
                 _DbgPrintF(DEBUGLVL_VERBOSE,("  Entering D%d",ULONG(m_PowerState)-ULONG(PowerDeviceD0)));
                 break;
@@ -2547,18 +2571,24 @@ NTSTATUS InterruptServiceRoutine
     IN      PINTERRUPTSYNC  InterruptSync,
     IN      PVOID           DynamicContext
 )
-{
+{	
+	//no printing in an ISR
+    //_DbgPrintF( DEBUGLVL_TERSE, ("***[CAdapterCommon::InterruptServiceRoutine]"));
+	
+	// if the AdapterCommon object isn't inited yet we really shouldn't even be here
+	// but it's possible this is happening when loading onto a shared IRQ after startup
 
-    ASSERT(DynamicContext);
+    if (!DynamicContext) {
+		return STATUS_UNSUCCESSFUL;
+	}
+	if (!InterruptSync) {
+		return STATUS_UNSUCCESSFUL;
+	}
 
     CAdapterCommon *that = (CAdapterCommon *) DynamicContext;
 
-    //_DbgPrintF( DEBUGLVL_TERSE, ("***[CAdapterCommon::InterruptServiceRoutine]"));
-
-	//
     // ACK the ISR. note we don't have any direct access to CAdapterCommon, gotta use the pointer
-	// todo: how do we handle being called if the AdapterCommon object isn't inited yet?
-	// todo: call from a DPC fallback if the IRQ does not appear to be firing properly
+	// todo: call Service from a DPC fallback if the IRQ does not appear to be firing properly
 
     // get out of here immediately if it's not our IRQ
 	HDA_INTERRUPT_TYPE irqType = that->AcknowledgeIRQ();
@@ -2568,14 +2598,14 @@ NTSTATUS InterruptServiceRoutine
 		return STATUS_SUCCESS; //without queuing the DPC
 	}
 
-    ASSERT(InterruptSync);
-    ASSERT(that->m_pServiceGroupWave);
+    if(!(that->m_pServiceGroupWave)){
+		return STATUS_UNSUCCESSFUL;
+	}
 
     //
     // Make sure there is a wave port driver.
     //
-    if (that->m_pPortWave)
-    {
+    if (that->m_pPortWave) {
         //
         // Tell it it needs to do some work.
         //
@@ -2585,61 +2615,69 @@ NTSTATUS InterruptServiceRoutine
 }
 
 //stop stream and clear all stream registers
-STDMETHODIMP_(NTSTATUS) CAdapterCommon::hda_stop_stream (void) {
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::hda_stop_stream (BOOLEAN In) {
 	NTSTATUS ntStatus = STATUS_SUCCESS;
 
-	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_stop_stream]"));
+	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_stop_stream] %s ", In ? "input" : "output"));
+
+	USHORT StreamBase = In ? InputStreamBase : OutputStreamBase;
     
 	//for first output stream: turn off IOC IRQs, disable the Run bit
-	writeUCHAR(OutputStreamBase + 0x00, 0x00);
+	writeUCHAR(StreamBase + 0x00, 0x00);
 	ULONG ticks = 0;
 	while(ticks++ < 40) {
 		//wait till the run bit reads 0 to confirm it has stopped
 		//should be within 40 us
 		KeStallExecutionProcessor(1);
-		if((readUCHAR(OutputStreamBase + 0x00) & SDCTL_RUN )== 0x0 ) {
+		if((readUCHAR(StreamBase + 0x00) & SDCTL_RUN )== 0x0 ) {
 			break;
 		}
 	}
-	if((readUCHAR(OutputStreamBase + 0x00) & SDCTL_RUN ) == SDCTL_RUN) {
+	if((readUCHAR(StreamBase + 0x00) & SDCTL_RUN ) == SDCTL_RUN) {
 		DOUT (DBG_ERROR, ("HDA: can not stop stream"));
 		ntStatus = STATUS_TIMEOUT;
 	}
  
 	//reset stream registers
-	writeUCHAR(OutputStreamBase + 0x00, 0x01);
+	writeUCHAR(StreamBase + 0x00, 0x01);
 	ticks = 0;
 	while(ticks++ < 10) {
 		KeStallExecutionProcessor(1);
-		if((readUCHAR(OutputStreamBase + 0x00) & 0x1)==0x1) {
+		if((readUCHAR(StreamBase + 0x00) & 0x1)==0x1) {
 			break;
 		}
 	}
-	if((readUCHAR(OutputStreamBase + 0x00) & 0x1)==0x0) {
+	if((readUCHAR(StreamBase + 0x00) & 0x1)==0x0) {
 		DOUT (DBG_ERROR, ("HDA: can not start resetting stream"));
 	}
 	KeStallExecutionProcessor(5);
-	writeUCHAR(OutputStreamBase + 0x00, 0x00);
+	writeUCHAR(StreamBase + 0x00, 0x00);
 	ticks = 0;
 	while(ticks++<10) {
 		KeStallExecutionProcessor(1);
-			if((readUCHAR(OutputStreamBase + 0x00) & 0x1)==0x0) {
+			if((readUCHAR(StreamBase + 0x00) & 0x1)==0x0) {
 			break;
 		}
 	}
-	if((readUCHAR(OutputStreamBase + 0x00) & 0x1)==0x1) {
+	if((readUCHAR(StreamBase + 0x00) & 0x1)==0x1) {
 		DOUT (DBG_ERROR, ("HDA: can not stop resetting stream"));
 		ntStatus = STATUS_TIMEOUT;
 	}
 	KeStallExecutionProcessor(5);
 
 	//clear error bits
-	writeUCHAR(OutputStreamBase + 0x03, 0x1C);
+	writeUCHAR(StreamBase + 0x03, 0x1C);
     return ntStatus;
 }
 
-STDMETHODIMP_(void) CAdapterCommon::hda_start_sound(void) {
-	DOUT (DBG_SYSINFO, ("HDA: starting output stream pos %d", readULONG(OutputStreamBase + 0x04)));
+// Start playing or capturing from first Input or Output stream
+STDMETHODIMP_(void) CAdapterCommon::hda_start_sound(BOOLEAN In) {
+	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_start_sound] %s ", In ? "input" : "output"));
+
+	USHORT StreamBase = In ? InputStreamBase : OutputStreamBase;  
+
+	DOUT (DBG_SYSINFO, ("HDA: starting output stream pos %s %d",
+		In ? "input" : "output", readULONG(StreamBase + 0x04)));
 	//
     // Make sure there is a wave port driver.
     //
@@ -2647,42 +2685,57 @@ STDMETHODIMP_(void) CAdapterCommon::hda_start_sound(void) {
         // Tell it it needs to do some work.
         m_pPortWave->Notify(m_pServiceGroupWave);
 		
-		//Stream tag #1, stream is an output
-		writeUCHAR(OutputStreamBase + 0x02, 0x14);
+		if (In) {
+			//tag with input stream tag, no other options
+			writeUCHAR(StreamBase + 0x02, (HDA_INPUT_STREAM_TAG << 4) | 0x0);
 
-		//start playing output stream 1 with BDL IOC interrupts
-		writeUCHAR(OutputStreamBase + 0x00, 0x06);
+			//start capturing input stream with BDL IOC interrupts
+			writeUCHAR(StreamBase + 0x00, 0x06);
+		} else {
+			//tag with output stream tag, set stream to output if it is bidi
+			writeUCHAR(StreamBase + 0x02, (HDA_OUTPUT_STREAM_TAG << 4) | 0x8);
+
+			//start playing stream with BDL IOC interrupts
+			writeUCHAR(StreamBase + 0x00, 0x06);
+		}
     } else {
-		DOUT (DBG_ERROR, ("Can't start playback with no wave port!"));
+		DOUT (DBG_ERROR, ("Can't start stream: no wave port!"));
 	}
 
 }
 
-STDMETHODIMP_(void) CAdapterCommon::hda_stop_sound(void) {
-	DOUT (DBG_SYSINFO, ("HDA: stopping output stream pos %d", readULONG(OutputStreamBase + 0x04)));
-	writeUCHAR(OutputStreamBase + 0x00, 0x00);
+STDMETHODIMP_(void) CAdapterCommon::hda_stop_sound(BOOLEAN In) {
+
+	USHORT StreamBase = In ? InputStreamBase : OutputStreamBase;
+
+	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_stop_sound] %s pos %d",
+		In ? "input" : "output", readULONG(StreamBase + 0x04)));
+
+	writeUCHAR(StreamBase + 0x00, 0x00);
 	ULONG ticks = 0;
 	while(ticks++ < 40) {
 		//wait till the run bit reads 0 to confirm it has stopped
 		//should be within 40 us
 		KeStallExecutionProcessor(1);
-		if((readUCHAR(OutputStreamBase + 0x00) & 0x2)==0x0) {
+		if((readUCHAR(StreamBase + 0x00) & 0x2)==0x0) {
 			break;
 		}
 	}
-	if((readUCHAR(OutputStreamBase + 0x00) & 0x2)==0x2) {
+	if((readUCHAR(StreamBase + 0x00) & 0x2)==0x2) {
 		DOUT (DBG_ERROR, ("HDA: can not stop stream"));
 	}
-	DOUT (DBG_SYSINFO, ("HDA: stopped stream pos %d", readULONG(OutputStreamBase + 0x04)));
+	DOUT (DBG_SYSINFO, ("HDA: stopped stream pos %d", readULONG(StreamBase + 0x04)));
 }
 
 
-STDMETHODIMP_(ULONG) CAdapterCommon::hda_get_actual_stream_position(void) {
-	//todo: support multiple streams
-	USHORT stream_id = FirstOutputStream; // stream 4 for most chipsets		
-	if (useDmaPos){
+STDMETHODIMP_(ULONG) CAdapterCommon::hda_get_actual_stream_position(BOOLEAN In) {
+
+	USHORT StreamBase = In ? InputStreamBase : OutputStreamBase;
+	USHORT stream_id = In ? FirstInputStream : FirstOutputStream; // stream 4 for most chipsets	
+	
+	if (Settings.useDmaPos){
 		ULONG dpos = *(ULONG *)(((UCHAR *)DmaPosBuffer.AlignedVirtualAddress) + (stream_id * 8));
-		ULONG lpos = readULONG(OutputStreamBase + 0x04);
+		ULONG lpos = readULONG(StreamBase + 0x04);
 
 		//check if DMA position buffer is moving or if it's stuck at 0
 		//TODO: dpos ever updating from 0 is not sufficient to confirm it works all the time
@@ -2694,7 +2747,7 @@ STDMETHODIMP_(ULONG) CAdapterCommon::hda_get_actual_stream_position(void) {
 			//LPIB is moving but DMA isn't
 			if (++bad_dpos_count > 9){
 				DOUT (DBG_ERROR, ("DMA position buffer not working, falling back to LPIB"));
-				useDmaPos = FALSE;
+				Settings.useDmaPos = FALSE;
 				return lpos;
 			}
 			return dpos;
@@ -2703,7 +2756,7 @@ STDMETHODIMP_(ULONG) CAdapterCommon::hda_get_actual_stream_position(void) {
 		}
 	} else {
 		//using LPIB
-		return readULONG(OutputStreamBase + 0x04);
+		return readULONG(StreamBase + 0x04);
 	}
 }
 
@@ -2769,114 +2822,227 @@ STDMETHODIMP_(void) CAdapterCommon::clearULONGBit(USHORT reg, ULONG flag)
 	writeULONG(reg, readULONG(reg) & ~flag);
 }
 
-STDMETHODIMP_(NTSTATUS) CAdapterCommon::hda_setup_stream_descriptor(PDMACHANNEL DmaChannel) {
-	
+
+BOOLEAN out_sd_valid;
+
+
+// Sets up the Stream Descriptor for a channel
+// to use the appropriate Buffer Descriptor List
+// Must be called evry time the stream descriptor has been reset
+// which is on stream creation, and every time the stream write pointer
+// has been reset by clearing the Stream Descriptor.
+// which you have to do to reset the Play pointer to zero.
+
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::hda_setup_stream_descriptor(
+	PDMACHANNEL DmaChannel,
+	IN  USHORT  entries,
+	IN  BOOLEAN in	
+	) {
+
+	HDA_DMA_COMMON_BUFFER Bdl = in ? InputBdl : OutputBdl; 
+	USHORT StreamBase = in ? InputStreamBase : OutputStreamBase;
+
 	ULONG i = 0;
 	NTSTATUS ntStatus = STATUS_SUCCESS;
 
 	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_setup_stream_descriptor]"));
 
-	if( m_PowerState > PowerDeviceD1 ) {
+	if (m_PowerState > PowerDeviceD1) {
 		DOUT (DBG_ERROR, ("Device in low power state D%d, not ok to touch it", m_PowerState));
 		return STATUS_POWER_STATE_INVALID;
 	}
 
-	//get the physical and virtual address pointers from the dma channel object
-	BufLogicalAddress = DmaChannel->PhysicalAddress();
-	BufVirtualAddress = DmaChannel->SystemAddress();
+	if (!DmaChannel || !StreamBase) {
+		return STATUS_INVALID_PARAMETER;
+	}
+
+	if (entries == 0) {
+		DOUT(DBG_ERROR, ("no BDL entries created"));
+		return STATUS_UNSUCCESSFUL;
+	}
+
 	ULONG audBufSize = DmaChannel->BufferSize();
 
-	DOUT(DBG_SYSINFO, ("Audio Buffer Virt Addr = 0x%X,", BufVirtualAddress));
-	DOUT(DBG_SYSINFO, ("Audio Buffer Phys Addr = 0x%X,", BufLogicalAddress));
-	DOUT(DBG_SYSINFO, ("Audio Buffer Size = %d,", audBufSize));
-	
-	//divide the buffer into <entries> chunks (buffer must be an integer multiple of chunk size)
-	
-	ULONG entries = audBufSize / 2048;
-	if(entries > 128UL) entries = 128;
-	for(i = 0; i < (entries * 4); i += 4){
-		BdlBuffer.AlignedVirtualAddress[i+0] = BufLogicalAddress.LowPart + (i/4)*(audBufSize/entries);
-		BdlBuffer.AlignedVirtualAddress[i+1] = BufLogicalAddress.HighPart;
-		BdlBuffer.AlignedVirtualAddress[i+2] = audBufSize / entries;
-		BdlBuffer.AlignedVirtualAddress[i+3] = BDLE_FLAG_IOC; //interrupt on completion ON
-	}
-	
-	//fill BDL entries out with 10 ms buffer chunks (1792 bytes at 44100)
-	//this does not work on Virtualbox - do buffers really need to be power of 2 secretly?
-	/*
-	BDLE* Bdl = reinterpret_cast<BDLE*>(BdlBuffer.AlignedVirtualAddress);
-	PHYSICAL_ADDRESS BasePhys = BufLogicalAddress;
-    ULONG offset = 0;
-    USHORT entries = 0;
-
-    while ((offset + CHUNK_SIZE) <= audBufSize && entries < 256)
-    {
-        Bdl[entries].Address = BasePhys.QuadPart + offset;
-        Bdl[entries].Length  = CHUNK_SIZE;
-        Bdl[entries].Flags   = BDLE_FLAG_IOC;     // interrupt every ~10 ms
-        offset += CHUNK_SIZE;
-        entries++;
-    }
-
-    //handle any leftover < CHUNK_SIZE tail
-    ULONG remainder = audBufSize - offset;
-    if (remainder >= 128) {
-        remainder &= ~127;  // trim to 128-byte boundary
-        Bdl[entries].Address = BasePhys.QuadPart + offset;
-        Bdl[entries].Length  = remainder;
-        Bdl[entries].Flags   = BDLE_FLAG_IOC;
-        entries++;
-    }
-	*/
-	
-	//let's print enough of the BDL and make sure we've got it right
-	/*
-	for(i = 0; i < ((int)BdlSize); i += 4){
-		DOUT(DBG_SYSINFO, 
-		("BDL %d: Phys Addr 0x%08lX %08lX Length %d Flags %X", 
-				(i/4), BdlBuffer.AlignedVirtualAddress[i+1], BdlBuffer.AlignedVirtualAddress[i], BdlBuffer.AlignedVirtualAddress[i+2], BdlBuffer.AlignedVirtualAddress[i+3]));
-	}
-	*/
-	
-
-	DOUT(DBG_SYSINFO, ("BDL set up"));
-
-	
-	//Flush audio buffer and BDL out of cache to RAM
-	//to be sure controller will read correct data.
-	//KeFlushIoBuffers is defined to nothing in the NT DDK so do this with asm
-
-	//CacheLineFlush(BufVirtualAddress, audBufSize);
-	CacheLineFlush(BdlBuffer.RawVirtualAddress, BdlBuffer.RawLength);
-
-	//set buffer registers
-	writeULONG(OutputStreamBase + 0x18, BdlBuffer.AlignedLogicalAddress.LowPart);
-	writeULONG(OutputStreamBase + 0x1C, BdlBuffer.AlignedLogicalAddress.HighPart);
-	writeULONG(OutputStreamBase + 0x08, audBufSize);
-	writeUSHORT(OutputStreamBase + 0x0C, (USHORT)(entries - 1)); //there are entries-1 entries in buffer
+	//set registers on stream descriptor
+	writeULONG(StreamBase + 0x18, Bdl.AlignedLogicalAddress.LowPart);
+	writeULONG(StreamBase + 0x1C, Bdl.AlignedLogicalAddress.HighPart);
+	writeULONG(StreamBase + 0x08, audBufSize);
+	writeUSHORT(StreamBase + 0x0C, (USHORT)(entries - 1)); //there are entries-1 entries in buffer
 
 	//clear pending codec interrupts once, we do not care
 	UCHAR rirbsts = readUCHAR(0x5D);
 	DOUT(DBG_SYSINFO, ("rirb sts %X",rirbsts));
 	writeUCHAR(0x5D, 0x5);
-
-	//enable interrupts from output stream 1
-	//TODO account for other streams in use
-	writeULONG(0x20, ((1 << 31) | (1 << FirstOutputStream)) );
 	
+	//global interrupt enable
+	setULONGBit(0x20, 1UL << 31 );
+	//enable interrupts from the stream
+	setULONGBit(0x20, 1UL << (in ? FirstInputStream : FirstOutputStream) );
+
 	// Memory Fence: Ensures all flushes are globally visible 
 	// before the ISR/DPC returns
-		__asm {
-		    _emit 0x0F // MFENCE
-		    _emit 0xAE
-		    _emit 0xF0
+	if (g_bHasClFlush) {    
+		__asm { _emit 0x0F // MFENCE
+			    _emit 0xAE
+				_emit 0xF0
 		}
-
-	DOUT(DBG_SYSINFO, ("stream descriptor ready"));
-
+	}
 	// wait for Play state to actually start the stream though.
 	
     return ntStatus;
+}
+
+
+
+/**
+ * hda_setup_bdl
+ *
+ * Populates a HD Audio Buffer Descriptor List (BDL) for a WaveCyclic audio buffer.
+ *
+ * @param bdl_table         Pointer to contiguous memory holding the BDL array.
+
+ * @param physical_address  Base physical address of the contiguous audio buffer.
+ * @param audBufSize Total size of the audio buffer in bytes (multiple of 4096).
+ * @param sample_rate       Audio sample rate (e.g., 44100, 48000).
+ * @param bit_depth         Bits per sample (e.g., 16, 24, 32).
+ * @param channels          Number of audio channels (e.g., 2).
+ * @param target_interval_ms Target interrupt interval in milliseconds (e.g., 10).
+ *
+ * @return Total number of BDL entries populated, or 0 on error.
+ */
+STDMETHODIMP_(USHORT) CAdapterCommon::hda_setup_bdl(
+	PDMACHANNEL    DmaChannel, 
+	BOOLEAN        in,
+    ULONG          sample_rate,
+    USHORT          bit_depth,
+    USHORT          channels,
+    ULONG          target_interval_ms
+){	
+
+	ULONG i = 0;
+	HDA_DMA_COMMON_BUFFER Bdl = in ? InputBdl : OutputBdl; 
+
+	DOUT (DBG_PRINT, ("[CAdapterCommon::hda_setup_bdl]"));
+
+	if (m_PowerState > PowerDeviceD1) {
+		DOUT (DBG_ERROR, ("Device in low power state D%d, not ok to touch it", m_PowerState));
+		return 0;
+	}
+
+	//sanity checks 1
+	if (!DmaChannel
+		|| (sample_rate < 8000)
+		|| (bit_depth < 8) 
+		|| (channels <= 0) || (channels > 8)
+		|| (target_interval_ms == 0)
+		) {
+		DOUT (DBG_ERROR, ("invalid parameters"));
+		return 0;
+	}
+
+	PHDA_BDL_ENTRY bdl_table = (PHDA_BDL_ENTRY)Bdl.AlignedVirtualAddress;
+
+	//get the physical and virtual address pointers from the dma channel object
+	PHYSICAL_ADDRESS physical_address = DmaChannel->PhysicalAddress();
+	PVOID BufVirtualAddress = DmaChannel->SystemAddress();
+	ULONG audBufSize = DmaChannel->BufferSize();
+	
+	// sanity checks 2
+	if (!bdl_table || !BufVirtualAddress || !audBufSize) {
+		DOUT (DBG_ERROR, ("invalid parameters"));
+		return 0;
+	}
+
+    ULONG bytes_per_frame = 0;
+    ULONG bytes_per_sec = 0;
+    ULONG target_chunk_bytes = 0;
+    ULONG aligned_chunk_bytes = 0;
+    ULONG current_offset = 0;
+    USHORT entry_count = 0;
+
+    // 1. Calculate frame size and PCM byte rate
+    bytes_per_frame = (bit_depth / 8) * channels;
+
+	DOUT(DBG_ERROR, ("bytes per frame %d", bytes_per_frame));
+    if (bytes_per_frame == 0) {
+		DOUT(DBG_ERROR, ("null frame size"));
+        return 0;
+    }
+
+    bytes_per_sec = sample_rate * bytes_per_frame;
+	DOUT(DBG_ERROR, ("bytes per sec %d", bytes_per_sec));
+
+    // 2. Calculate raw target bytes drained in target_interval_ms (10ms)
+    //    target = (bytes_per_sec * target_interval_ms) / 1000
+    target_chunk_bytes = (ULONG)(((ULONGLONG)bytes_per_sec * target_interval_ms) / 1000);
+	DOUT(DBG_ERROR, ("target chunk bytes %d", target_chunk_bytes));
+
+    // 3. Align chunk size to requirement
+    aligned_chunk_bytes = target_chunk_bytes & ~(HDA_ALIGNMENT_REQUIREMENT - 1);
+	DOUT(DBG_ERROR, ("aligned chunk bytes %d", aligned_chunk_bytes));
+
+    //    Ensure aligned_chunk_bytes is an exact multiple of PCM frame size
+    if (aligned_chunk_bytes % bytes_per_frame != 0) {
+        aligned_chunk_bytes -= (aligned_chunk_bytes % bytes_per_frame);
+    }
+
+    // Fallback safeguard: if 10ms is tiny, enforce at least cache line size
+    if (aligned_chunk_bytes < HDA_ALIGNMENT_REQUIREMENT) {
+        aligned_chunk_bytes = HDA_ALIGNMENT_REQUIREMENT;
+        // Align up to frame boundary if necessary
+        if (aligned_chunk_bytes % bytes_per_frame != 0) {
+            aligned_chunk_bytes += (bytes_per_frame - (aligned_chunk_bytes % bytes_per_frame));
+        }
+    }
+
+	DOUT(DBG_ERROR, ("aligned chunk bytes again %d", aligned_chunk_bytes));
+
+    // 4. Fill BDL Entries
+    while (current_offset < audBufSize) {
+        ULONG remaining_bytes = audBufSize - current_offset;
+        ULONG current_chunk_bytes = aligned_chunk_bytes;
+
+        if (entry_count >= HDA_MAX_BDL_ENTRIES) {
+            // Out of BDL slots
+			DOUT(DBG_ERROR, ("out of BDL slots %d", entry_count));
+            return 0;
+        }
+
+        // If remaining space is less than 1.5x chunk size, absorb it into the last entry
+        if (remaining_bytes < (aligned_chunk_bytes + (aligned_chunk_bytes / 2))) {
+            current_chunk_bytes = remaining_bytes;
+        }
+
+        // Compute physical address for this chunk
+        ULONGLONG chunk_phys_addr = physical_address.QuadPart + current_offset;
+
+        // Double check alignment rule on start address
+        if ((chunk_phys_addr & (HDA_ALIGNMENT_REQUIREMENT - 1)) != 0) {
+			DOUT(DBG_ERROR, ("Misalignment"))
+            return 0; // Misaligned physical address
+        }
+
+        bdl_table[entry_count].AddressLow  = (ULONG)(chunk_phys_addr & 0xFFFFFFFFUL);
+        bdl_table[entry_count].AddressHigh = (ULONG)((chunk_phys_addr >> 32) & 0xFFFFFFFFUL);
+        bdl_table[entry_count].LengthBytes = current_chunk_bytes;
+        bdl_table[entry_count].Flags       = HDA_BDL_IOC_ENABLE; // Set IOC for every chunk
+
+        current_offset += current_chunk_bytes;
+        entry_count++;
+
+        // If we absorbed the remainder, we're done
+        if (current_chunk_bytes == remaining_bytes) {
+            break;
+        }
+    }
+
+	//DOUT(DBG_SYSINFO, ("BDL set up"));
+	
+	//Flush BDL out of cache to RAM
+	//to be sure controller will read correct data.
+	CacheLineFlush(Bdl.RawVirtualAddress, Bdl.RawLength);
+
+    return entry_count;
 }
 
 inline STDMETHODIMP_(USHORT) CAdapterCommon::hda_return_sound_data_format(ULONG sample_rate, ULONG channels, ULONG bits_per_sample) {
@@ -2960,7 +3126,12 @@ CAdapterCommon::ReadWriteConfigSpace(
     PDEVICE_OBJECT targetObject;
 
     KeInitializeEvent(&event, NotificationEvent, FALSE);
-    targetObject = IoGetAttachedDeviceReference(DeviceObject);
+    if (m_pPDO) {
+        targetObject = m_pPDO;
+        ObReferenceObject(targetObject);
+    } else {
+        targetObject = IoGetAttachedDeviceReference(DeviceObject);
+    }
     irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP,
                                        targetObject,
                                        NULL,
@@ -3030,6 +3201,7 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::WriteConfigSpaceWord(UCHAR offset, USHOR
 
 STDMETHODIMP_(void) CAdapterCommon::CacheLineFlush(PVOID Destination, ULONG ByteCount){
 	// Manual Cache Invalidation for AMD 6xx-9xx Coherency..
+	// KeFlushIoBuffers is defined to nothing in the NT DDK so do this with asm
 	if (g_bHasClFlush) {        
         // We use a 64-byte stride (standard x86 cache line size)
 		ULONG_PTR start = (ULONG_PTR)Destination & ~((ULONG_PTR)63);
@@ -3114,7 +3286,7 @@ STDMETHODIMP_(NTSTATUS) CAdapterCommon::StartJackPolling()
 
     KeSetTimerEx(&JackPollTimer, due, 250, &JackPollDpc);
 
-    DbgPrint("WDMHDA: HP polling START\n");
+    DbgPrint("Headphone Jack Polling Started\n");
 	return STATUS_SUCCESS;
 }
 

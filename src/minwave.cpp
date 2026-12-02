@@ -1,15 +1,16 @@
 /*****************************************************************************
  * miniport.cpp - HDA wave miniport implementation
  *****************************************************************************
- * Copyright (c) Microsoft Corporation 1997-1999.  All rights reserved.
+ * Copyright (c) 1997-1999 Microsoft Corporation. (Later released under MIT License)
+ * Copyright 2025-2026 Drew Hoffman (Released under MIT License)
  */
 
 #include "minwave.h"
+#include "registry.h"
 #include "mydma.h"
 
+
 #define STR_MODULENAME "HDAwave: "
-#define PC_CACHEDIS 0x00100000  /* Allocate uncached pages - new for WDM */
-#define PC_CACHEWT  0x00080000  /* Allocate write through cache pages - new for WDM */ 
 
 
 
@@ -87,28 +88,51 @@ ProcessResources
     //
     // Get counts for the types of resources.
     //
-    ULONG   countMemory    = ResourceList->NumberOfMemories();
+    ULONG   countMemory = ResourceList->NumberOfMemories();
     ULONG   countIRQ    = ResourceList->NumberOfInterrupts();
-
-#if (DBG)
-    _DbgPrintF(DEBUGLVL_VERBOSE,("Starting HDA wave on IRQ %d",
-        ResourceList->FindUntranslatedInterrupt(0)->u.Interrupt.Level) );
-
-#endif
 
 	//
     // Make sure we have the expected number of resources.
 	// 
-    //
 	NTSTATUS ntStatus = STATUS_SUCCESS;
 
-	if  (   (countMemory < 1)
-        ||  (countIRQ < 1)
-        )
-    {
-        _DbgPrintF(DEBUGLVL_TERSE,("unknown configuraton; check your code!"));
-        ntStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+	if  ( (countMemory < 1) || (countIRQ < 1) ) {
+        _DbgPrintF(DEBUGLVL_TERSE,("Expected device resources not found!"));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+
+	//Create the two DMA channel objects
+
+	//render channel
+	ntStatus = CreateDmaChannel(ResourceList, FALSE);
+	
+	if(!NT_SUCCESS(ntStatus)){
+		return ntStatus;
+	}
+
+	//capture channel 
+	ntStatus = CreateDmaChannel(ResourceList, TRUE);
+
+	if(!NT_SUCCESS(ntStatus)){
+		//if capture doesn't succeed, also release the render channel
+		if (DmaChannelRender){
+			DmaChannelRender->Release();
+			DmaChannelRender = NULL;
+		}
+		return ntStatus;
+	}
+	
+    return ntStatus;
+}
+
+NTSTATUS CMiniportWaveCyclicHDA::CreateDmaChannel (
+	IN      PRESOURCELIST   ResourceList,
+	IN		BOOLEAN			isCapture
+)
+{
+	PAGED_CODE();
+	NTSTATUS ntStatus = STATUS_SUCCESS;
+	PDMACHANNEL DmaChannel;
 
 	//
     // Create the DMA Channel object.
@@ -127,8 +151,7 @@ ProcessResources
 
 	//PcNewDmaChannel is missing from Win2K DDK so i can't use my own DeviceDescription
 
-    if (!NT_SUCCESS (ntStatus))
-    {
+    if (!NT_SUCCESS (ntStatus)) {
         DOUT (DBG_ERROR, ("Failed on NewMasterDmaChannel!"));
         return ntStatus;
     }
@@ -147,9 +170,10 @@ ProcessResources
 	}
 
 	//
-    // Allocate the buffer. start MUST be aligned to 128 bytes
+    // Allocate the buffer. start MUST be aligned to HDA_ALIGNMENT_REQUIREMENT
 	// this may fail or return a smaller buffer than requested
     //
+
     if (NT_SUCCESS(ntStatus)) {
         ULONG  lDMABufferLength = MAXLEN_DMA_BUFFER;
             
@@ -161,14 +185,13 @@ ProcessResources
 		DOUT (DBG_SYSINFO, ("Allocated DMA buffer of size %d", DmaChannel->AllocatedBufferSize() ));
 		DOUT (DBG_SYSINFO, ("Physical address %X", DmaChannel->PhysicalAddress().LowPart ));
 		
-		//require 128 byte alignment
-		if ( (DmaChannel->PhysicalAddress().LowPart & 0x7F) != 0) {
+		//confirm alignment
+		if ( (DmaChannel->PhysicalAddress().LowPart & (HDA_ALIGNMENT_REQUIREMENT-1)) != 0) {
 			DOUT (DBG_ERROR, ("DMA Buffer not properly aligned!" ));
 			ntStatus = STATUS_BUFFER_TOO_SMALL;
 		}
     }
-	if (NT_SUCCESS(ntStatus))
-    {
+	if (NT_SUCCESS(ntStatus)) {
 		PVOID pSystemAddress = DmaChannel->SystemAddress();
 		ULONG bufferSize = DmaChannel->AllocatedBufferSize();
 
@@ -184,7 +207,15 @@ ProcessResources
         }
 	}
 
-    return ntStatus;
+	//assign to the correct places in the object
+	
+	if(isCapture) {
+		DmaChannelCapture = DmaChannel;
+	} else {
+		DmaChannelRender = DmaChannel;
+	}
+
+	return ntStatus;
 }
 
 /*****************************************************************************
@@ -204,7 +235,8 @@ ValidateFormat
     ASSERT(Format);
 
     _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::ValidateFormat]"));
-
+	//_DbgPrintF(DEBUGLVL_VERBOSE,("rate %d, depth %d",
+	//	Registry::allowHighRate, Settings.allowHighDepth));
     NTSTATUS ntStatus;
 
     //
@@ -219,9 +251,12 @@ ValidateFormat
     // type of specifier used to indicate format specifics.  We are only
     // supporting PCM audio formats that use WAVEFORMATEX.
     //
-	// Limiting this to 22050-48000 because Windows's kernel mixer will
+	// Limiting this to 8000-48000 because Windows's kernel mixer will
 	// try to resample anything lower to the highest supported multiple
-	// and native 8-11khz if even supported by the codec causes problems with buffering
+	// native 8-11khz if even supported by the codec causes problems with buffering
+	//
+	// 8 and 16-bit formats only supported for now. TODO: add other bit depths
+
     if  (   (Format->FormatSize >= sizeof(KSDATAFORMAT_WAVEFORMATEX))
         &&  IsEqualGUIDAligned(Format->MajorFormat,KSDATAFORMAT_TYPE_AUDIO)
         &&  IsEqualGUIDAligned(Format->SubFormat,KSDATAFORMAT_SUBTYPE_PCM)
@@ -231,29 +266,35 @@ ValidateFormat
                 KSDATAFORMAT_SPECIFIER_WAVEFORMATEX
             )
         &&  (waveFormat->wFormatTag == WAVE_FORMAT_PCM)
-        &&  (   (waveFormat->wBitsPerSample == 16)
+        &&  (   (waveFormat->wBitsPerSample == 8) 
+				|| (waveFormat->wBitsPerSample == 16)
+				|| (Settings.allowHighDepth 
+					&& waveFormat->wBitsPerSample == 32) 
             )
-        &&  (   (waveFormat->nChannels == 2)
-
+        &&  (   (waveFormat->nChannels == 1) ||
+				(waveFormat->nChannels == 2)
+				
             )
-        &&  (   (waveFormat->nSamplesPerSec >= 8000)
-            &&  (waveFormat->nSamplesPerSec <= 48000)
+        &&  (waveFormat->nSamplesPerSec >= 8000)
+		&&  (   Settings.allowHighRate ?
+					(waveFormat->nSamplesPerSec <= 96000)
+				  : 
+					(waveFormat->nSamplesPerSec <= 48000)
             )
         )
     {
         ntStatus = STATUS_SUCCESS;
 
-		if (AdapterCommon->hda_is_supported_sample_rate(waveFormat->nSamplesPerSec) == TRUE){
+		if (AdapterCommon->hda_is_supported_sample_rate(waveFormat->nSamplesPerSec)) {
 			ntStatus = STATUS_SUCCESS;
 		} else {
 			ntStatus = STATUS_UNSUCCESSFUL;
 		}
 
-		//try programming the given sample rate and see if it works
-		//ntStatus = AdapterCommon->ProgramSampleRate(waveFormat->nSamplesPerSec);
     }
-    else
-    {
+
+    else {
+		_DbgPrintF(DEBUGLVL_VERBOSE, ("Invalid rate parameter"));
         ntStatus = STATUS_INVALID_PARAMETER;
     }
 
@@ -329,9 +370,14 @@ CMiniportWaveCyclicHDA::
     {
         Port->Release();
     }
-	if (DmaChannel)
+	if (DmaChannelCapture)
     {
-        DmaChannel->Release();
+        DmaChannelCapture->Release();
+    }
+
+	if (DmaChannelRender)
+    {
+        DmaChannelRender->Release();
     }
 
     if (ServiceGroup)
@@ -347,7 +393,7 @@ CMiniportWaveCyclicHDA::
 /*****************************************************************************
  * CMiniportWaveCyclicHDA::Init()
  *****************************************************************************
- * Initializes a the miniport.
+ * Initialize-a the Miniport.
  */
 STDMETHODIMP
 CMiniportWaveCyclicHDA::
@@ -364,13 +410,14 @@ Init
     ASSERT(ResourceList);
     ASSERT(Port_);
 
-    _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::init]"));
+    _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::Init]"));
 
     //
     // AddRef() is required because we are keeping this pointer.
     //
     Port = Port_;
     Port->AddRef();
+
 
     //
     // We want the IAdapterCommon interface on the adapter common object,
@@ -384,6 +431,8 @@ Init
             (PVOID *) &AdapterCommon
         );
 
+	Settings = AdapterCommon->GetSettings();
+
     //
     // We need a service group for notifications.  We will bind all the
     // streams that are created to this single service group.  All interrupt
@@ -394,7 +443,6 @@ Init
     //
     if (NT_SUCCESS(ntStatus))
     {
-        KeInitializeMutex(&SampleRateSync,1);
         ntStatus = PcNewServiceGroup(&ServiceGroup,NULL);
         if (NT_SUCCESS(ntStatus))
         {
@@ -440,38 +488,29 @@ Init
  * PinDataRangesStream
  *****************************************************************************
  * Structures indicating range of valid format values for streaming pins.
+ *
+ * NOTE: These are no longer used directly by the filter descriptor.
+ * BuildPinDataRanges() copies this template and adjusts MaxBitsPerSample
+ * and MaxSampleFrequency based on registry keys and OS version.
  */
+
 static
-KSDATARANGE_AUDIO PinDataRangesStream[] =
+KSDATARANGE_AUDIO PinDataRangesStreamTemplate =
 {
     {
-        {
-            sizeof(KSDATARANGE_AUDIO),
-            0,
-            0,
-            0,
-            STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-            STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-        },
-        2,      // Max number of channels.
-        16,      // Minimum number of bits per sample.
-        16,     // Maximum number of bits per channel.
-        8000,   // Minimum rate. 
-        48000   // Maximum rate.
-    }
-};
-
-/*****************************************************************************
- * PinDataRangePointersStream
- *****************************************************************************
- * List of pointers to structures indicating range of valid format values
- * for streaming pins.
- */
-static
-PKSDATARANGE PinDataRangePointersStream[] =
-{
-    PKSDATARANGE(&PinDataRangesStream[0])
+        sizeof(KSDATARANGE_AUDIO),
+        0,
+        0,
+        0,
+        STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
+        STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
+        STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
+    },
+    2,      // Max number of channels.
+    8,      // Minimum number of bits per sample.
+    16,     // Maximum number of bits per sample (default, adjusted dynamically).
+    8000,   // Minimum rate. 
+    48000   // Maximum rate (default, adjusted dynamically).
 };
 
 /*****************************************************************************
@@ -506,90 +545,7 @@ PKSDATARANGE PinDataRangePointersBridge[] =
 };
 
 /*****************************************************************************
- * MiniportPins
- *****************************************************************************
- * List of pins.
- */
-static
-PCPIN_DESCRIPTOR 
-MiniportPins[] =
-{
-    // Wave In Streaming Pin (Capture)
-    {
-        1,1,0,
-        NULL,
-        {
-            0,
-            NULL,
-            0,
-            NULL,
-            SIZEOF_ARRAY(PinDataRangePointersStream),
-            PinDataRangePointersStream,
-            KSPIN_DATAFLOW_OUT,
-            KSPIN_COMMUNICATION_SINK,
-            (GUID *) &PINNAME_CAPTURE,
-            &KSAUDFNAME_RECORDING_CONTROL,  // this name shows up as the recording panel name in SoundVol.
-            0
-        }
-    },
-    // Wave In Bridge Pin (Capture - From Topology)
-    {
-        0,0,0,
-        NULL,
-        {
-            0,
-            NULL,
-            0,
-            NULL,
-            SIZEOF_ARRAY(PinDataRangePointersBridge),
-            PinDataRangePointersBridge,
-            KSPIN_DATAFLOW_IN,
-            KSPIN_COMMUNICATION_NONE,
-            (GUID *) &KSCATEGORY_AUDIO,
-            NULL,
-            0
-        }
-    },
-    // Wave Out Streaming Pin (Renderer)
-    {
-        1,1,0,
-        NULL,
-        {
-            0,
-            NULL,
-            0,
-            NULL,
-            SIZEOF_ARRAY(PinDataRangePointersStream),
-            PinDataRangePointersStream,
-            KSPIN_DATAFLOW_IN,
-            KSPIN_COMMUNICATION_SINK,
-            (GUID *) &KSCATEGORY_AUDIO,
-            NULL,
-            0
-        }
-    },
-    // Wave Out Bridge Pin (Renderer)
-    {
-        0,0,0,
-        NULL,
-        {
-            0,
-            NULL,
-            0,
-            NULL,
-            SIZEOF_ARRAY(PinDataRangePointersBridge),
-            PinDataRangePointersBridge,
-            KSPIN_DATAFLOW_OUT,
-            KSPIN_COMMUNICATION_NONE,
-            (GUID *) &KSCATEGORY_AUDIO,
-            NULL,
-            0
-        }
-    }
-};
-
-/*****************************************************************************
- * TopologyNodes
+ * MiniportNodes
  *****************************************************************************
  * List of nodes.
  */
@@ -625,32 +581,179 @@ PCCONNECTION_DESCRIPTOR MiniportConnections[] =
 };
 
 /*****************************************************************************
- * MiniportFilterDescriptor
+ * CMiniportWaveCyclicHDA::BuildPinDataRanges()
  *****************************************************************************
- * Complete miniport description.
+ * Builds the pin data ranges, pin descriptors, and filter descriptor
+ * dynamically based on registry settings and OS version.
+ *
+ * Gates:
+ *   - 32-bit depth requires BOTH Settings.allowHighDepth AND
+ *     Settings.isWin2kOrLater (Win98 cannot handle >16 bit in pin ranges)
+ *   - 96 kHz rate requires Settings.allowHighRate
+ *     (avoids format negotiation lag when hardware only supports 48 kHz)
  */
-static
-PCFILTER_DESCRIPTOR 
-MiniportFilterDescriptor =
+void
+CMiniportWaveCyclicHDA::BuildPinDataRanges()
 {
-    0,                                  // Version
-    NULL,                               // AutomationTable
-    sizeof(PCPIN_DESCRIPTOR),           // PinSize
-    SIZEOF_ARRAY(MiniportPins),         // PinCount
-    MiniportPins,                       // Pins
-    sizeof(PCNODE_DESCRIPTOR),          // NodeSize
-    SIZEOF_ARRAY(MiniportNodes),        // NodeCount
-    MiniportNodes,                      // Nodes
-    SIZEOF_ARRAY(MiniportConnections),  // ConnectionCount
-    MiniportConnections,                // Connections
-    0,                                  // CategoryCount
-    NULL                                // Categories
-};
+    PAGED_CODE();
+
+	_DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::BuildPinDataRanges]"));
+
+
+    //
+    // Step 1: Build the streaming pin data range from the template,
+    //         adjusting max bit depth and sample rate.
+    //
+    DynPinDataRangesStream[0] = PinDataRangesStreamTemplate;
+
+    // 32-bit depth: requires both the registry key AND Windows 2000+
+    if (Settings.allowHighDepth && Settings.isWin2kOrLater) {
+        DynPinDataRangesStream[0].MaximumBitsPerSample = 32;
+        _DbgPrintF(DEBUGLVL_VERBOSE,
+            ("BuildPinDataRanges: 32-bit depth enabled (OS is Win2K+)"));
+    } else {
+        DynPinDataRangesStream[0].MaximumBitsPerSample = 16;
+        if (Settings.allowHighDepth && !Settings.isWin2kOrLater) {
+            _DbgPrintF(DEBUGLVL_TERSE,
+                ("BuildPinDataRanges: 32-bit depth requested but OS is Win9x, clamped to 16"));
+        }
+    }
+
+    // 96 kHz rate: requires only the registry key
+    if (Settings.allowHighRate) {
+        DynPinDataRangesStream[0].MaximumSampleFrequency = 96000;
+        _DbgPrintF(DEBUGLVL_VERBOSE,
+            ("BuildPinDataRanges: 96 kHz max rate enabled"));
+    } else {
+        DynPinDataRangesStream[0].MaximumSampleFrequency = 48000;
+    }
+
+    //
+    // Step 2: Build the pointer array for streaming data ranges.
+    //
+    DynPinDataRangePointersStream[0] =
+        PKSDATARANGE(&DynPinDataRangesStream[0]);
+
+    //
+    // Step 3: Build the pin descriptors.
+    //         Uses the dynamic streaming data range pointers for streaming pins
+    //         and the static bridge pointers for bridge pins.
+    //
+
+    // Pin 0: Wave In Streaming Pin (Capture)
+    RtlZeroMemory(&DynMiniportPins[0], sizeof(PCPIN_DESCRIPTOR));
+    DynMiniportPins[0].MaxGlobalInstanceCount = 1;
+    DynMiniportPins[0].MaxFilterInstanceCount = 1;
+    DynMiniportPins[0].MinFilterInstanceCount = 0;
+    DynMiniportPins[0].AutomationTable = NULL;
+    DynMiniportPins[0].KsPinDescriptor.InterfacesCount = 0;
+    DynMiniportPins[0].KsPinDescriptor.Interfaces = NULL;
+    DynMiniportPins[0].KsPinDescriptor.MediumsCount = 0;
+    DynMiniportPins[0].KsPinDescriptor.Mediums = NULL;
+    DynMiniportPins[0].KsPinDescriptor.DataRangesCount =
+        SIZEOF_ARRAY(DynPinDataRangePointersStream);
+    DynMiniportPins[0].KsPinDescriptor.DataRanges =
+        DynPinDataRangePointersStream;
+    DynMiniportPins[0].KsPinDescriptor.DataFlow = KSPIN_DATAFLOW_OUT;
+    DynMiniportPins[0].KsPinDescriptor.Communication = KSPIN_COMMUNICATION_SINK;
+    DynMiniportPins[0].KsPinDescriptor.Category =
+        (GUID *) &PINNAME_CAPTURE;
+    DynMiniportPins[0].KsPinDescriptor.Name =
+        &KSAUDFNAME_RECORDING_CONTROL;
+    DynMiniportPins[0].KsPinDescriptor.Reserved = 0;
+
+    // Pin 1: Wave In Bridge Pin (Capture - From Topology)
+    RtlZeroMemory(&DynMiniportPins[1], sizeof(PCPIN_DESCRIPTOR));
+    DynMiniportPins[1].MaxGlobalInstanceCount = 0;
+    DynMiniportPins[1].MaxFilterInstanceCount = 0;
+    DynMiniportPins[1].MinFilterInstanceCount = 0;
+    DynMiniportPins[1].AutomationTable = NULL;
+    DynMiniportPins[1].KsPinDescriptor.InterfacesCount = 0;
+    DynMiniportPins[1].KsPinDescriptor.Interfaces = NULL;
+    DynMiniportPins[1].KsPinDescriptor.MediumsCount = 0;
+    DynMiniportPins[1].KsPinDescriptor.Mediums = NULL;
+    DynMiniportPins[1].KsPinDescriptor.DataRangesCount =
+        SIZEOF_ARRAY(PinDataRangePointersBridge);
+    DynMiniportPins[1].KsPinDescriptor.DataRanges =
+        PinDataRangePointersBridge;
+    DynMiniportPins[1].KsPinDescriptor.DataFlow = KSPIN_DATAFLOW_IN;
+    DynMiniportPins[1].KsPinDescriptor.Communication =
+        KSPIN_COMMUNICATION_NONE;
+    DynMiniportPins[1].KsPinDescriptor.Category =
+        (GUID *) &KSCATEGORY_AUDIO;
+    DynMiniportPins[1].KsPinDescriptor.Name = NULL;
+    DynMiniportPins[1].KsPinDescriptor.Reserved = 0;
+
+    // Pin 2: Wave Out Streaming Pin (Renderer)
+    RtlZeroMemory(&DynMiniportPins[2], sizeof(PCPIN_DESCRIPTOR));
+    DynMiniportPins[2].MaxGlobalInstanceCount = 1;
+    DynMiniportPins[2].MaxFilterInstanceCount = 1;
+    DynMiniportPins[2].MinFilterInstanceCount = 0;
+    DynMiniportPins[2].AutomationTable = NULL;
+    DynMiniportPins[2].KsPinDescriptor.InterfacesCount = 0;
+    DynMiniportPins[2].KsPinDescriptor.Interfaces = NULL;
+    DynMiniportPins[2].KsPinDescriptor.MediumsCount = 0;
+    DynMiniportPins[2].KsPinDescriptor.Mediums = NULL;
+    DynMiniportPins[2].KsPinDescriptor.DataRangesCount =
+        SIZEOF_ARRAY(DynPinDataRangePointersStream);
+    DynMiniportPins[2].KsPinDescriptor.DataRanges =
+        DynPinDataRangePointersStream;
+    DynMiniportPins[2].KsPinDescriptor.DataFlow = KSPIN_DATAFLOW_IN;
+    DynMiniportPins[2].KsPinDescriptor.Communication = KSPIN_COMMUNICATION_SINK;
+    DynMiniportPins[2].KsPinDescriptor.Category =
+        (GUID *) &KSCATEGORY_AUDIO;
+    DynMiniportPins[2].KsPinDescriptor.Name = NULL;
+    DynMiniportPins[2].KsPinDescriptor.Reserved = 0;
+
+    // Pin 3: Wave Out Bridge Pin (Renderer)
+    RtlZeroMemory(&DynMiniportPins[3], sizeof(PCPIN_DESCRIPTOR));
+    DynMiniportPins[3].MaxGlobalInstanceCount = 0;
+    DynMiniportPins[3].MaxFilterInstanceCount = 0;
+    DynMiniportPins[3].MinFilterInstanceCount = 0;
+    DynMiniportPins[3].AutomationTable = NULL;
+    DynMiniportPins[3].KsPinDescriptor.InterfacesCount = 0;
+    DynMiniportPins[3].KsPinDescriptor.Interfaces = NULL;
+    DynMiniportPins[3].KsPinDescriptor.MediumsCount = 0;
+    DynMiniportPins[3].KsPinDescriptor.Mediums = NULL;
+    DynMiniportPins[3].KsPinDescriptor.DataRangesCount =
+        SIZEOF_ARRAY(PinDataRangePointersBridge);
+    DynMiniportPins[3].KsPinDescriptor.DataRanges =
+        PinDataRangePointersBridge;
+    DynMiniportPins[3].KsPinDescriptor.DataFlow = KSPIN_DATAFLOW_OUT;
+    DynMiniportPins[3].KsPinDescriptor.Communication =
+        KSPIN_COMMUNICATION_NONE;
+    DynMiniportPins[3].KsPinDescriptor.Category =
+        (GUID *) &KSCATEGORY_AUDIO;
+    DynMiniportPins[3].KsPinDescriptor.Name = NULL;
+    DynMiniportPins[3].KsPinDescriptor.Reserved = 0;
+
+    //
+    // Step 4: Build the filter descriptor.
+    //
+    DynFilterDescriptor.Version = 0;
+    DynFilterDescriptor.AutomationTable = NULL;
+    DynFilterDescriptor.PinSize = sizeof(PCPIN_DESCRIPTOR);
+    DynFilterDescriptor.PinCount = SIZEOF_ARRAY(DynMiniportPins);
+    DynFilterDescriptor.Pins = DynMiniportPins;
+    DynFilterDescriptor.NodeSize = sizeof(PCNODE_DESCRIPTOR);
+    DynFilterDescriptor.NodeCount = SIZEOF_ARRAY(MiniportNodes);
+    DynFilterDescriptor.Nodes = MiniportNodes;
+    DynFilterDescriptor.ConnectionCount = SIZEOF_ARRAY(MiniportConnections);
+    DynFilterDescriptor.Connections = MiniportConnections;
+    DynFilterDescriptor.CategoryCount = 0;
+    DynFilterDescriptor.Categories = NULL;
+
+    _DbgPrintF(DEBUGLVL_VERBOSE,
+        ("BuildPinDataRanges: maxDepth=%d maxRate=%d",
+         DynPinDataRangesStream[0].MaximumBitsPerSample,
+         DynPinDataRangesStream[0].MaximumSampleFrequency));
+}
 
 /*****************************************************************************
  * CMiniportWaveCyclicHDA::GetDescription()
  *****************************************************************************
- * Gets the topology.
+ * Gets the topology. Returns the dynamically-built filter descriptor
+ * whose pin data ranges reflect the current OS version and registry settings.
  */
 STDMETHODIMP
 CMiniportWaveCyclicHDA::
@@ -661,11 +764,14 @@ GetDescription
 {
     PAGED_CODE();
 
-    ASSERT(OutFilterDescriptor);
-
     _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::GetDescription]"));
 
-    *OutFilterDescriptor = &MiniportFilterDescriptor;
+	ASSERT(OutFilterDescriptor);
+
+	//build the data range tables
+	BuildPinDataRanges();
+
+    *OutFilterDescriptor = &DynFilterDescriptor;
 
     return STATUS_SUCCESS;
 }
@@ -713,7 +819,7 @@ DataRangeIntersection
         DigitalAudio = TRUE;
         
         //
-        // wired enough, the specifier here does not define the format of MatchingDataRange
+        // weird enough, the specifier here does not define the format of MatchingDataRange
         // but the format that is expected to be returned in ResultantFormat.
         //
         if (IsEqualGUIDAligned( 
@@ -792,7 +898,7 @@ DataRangeIntersection
                           ((PKSDATARANGE_AUDIO) MatchingDataRange)->MaximumChannels );
         
         //
-        // Check if the pin is still free
+        // Check if the capture pin is still free
         //
         if (!PinId)
         {
@@ -801,60 +907,15 @@ DataRangeIntersection
                 return STATUS_NO_MATCH;
             }
         }
-        else
-        {
-            if (AllocatedRender)
-            {
-                return STATUS_NO_MATCH;
-            }
-        }
-
-        //
-        // Check if one pin is in use -> use same sample frequency.
-        //
-        if (AllocatedCapture || AllocatedRender)
-        {
-            SampleFrequency = SamplingFrequency;
-            if ((SampleFrequency > ((PKSDATARANGE_AUDIO) MatchingDataRange)->MaximumSampleFrequency) ||
-                (SampleFrequency < ((PKSDATARANGE_AUDIO) MatchingDataRange)->MinimumSampleFrequency))
-            {
-                return STATUS_NO_MATCH;
-            }
-        }
-        else
-        {
-            SampleFrequency = min( AudioRange->MaximumSampleFrequency,
+		
+        SampleFrequency = min( AudioRange->MaximumSampleFrequency,
                  ((PKSDATARANGE_AUDIO) MatchingDataRange)->MaximumSampleFrequency );
 
-        }
 
         WaveFormatEx->nSamplesPerSec = SampleFrequency;
 
-        //
-        // Check if one pin is in use -> use other bits per sample.
-        //
-        if (AllocatedCapture || AllocatedRender)
-        {
-            if (Allocated8Bit)
-            {
-                BitsPerSample = 16;
-            }
-            else
-            {
-                BitsPerSample = 8;
-            }
-
-            if ((BitsPerSample > ((PKSDATARANGE_AUDIO) MatchingDataRange)->MaximumBitsPerSample) ||
-                (BitsPerSample < ((PKSDATARANGE_AUDIO) MatchingDataRange)->MinimumBitsPerSample))
-            {
-                return STATUS_NO_MATCH;
-            }
-        }
-        else
-        {
-            BitsPerSample = (USHORT) min( AudioRange->MaximumBitsPerSample,
+        BitsPerSample = (USHORT) min( AudioRange->MaximumBitsPerSample,
                           ((PKSDATARANGE_AUDIO) MatchingDataRange)->MaximumBitsPerSample );
-        }
 
 
         WaveFormatEx->wBitsPerSample = BitsPerSample;
@@ -898,7 +959,11 @@ DataRangeIntersection
  *****************************************************************************
  * Creates a new stream.  This function is called when a streaming pin is
  * created.
+ *
+ *In WaveOut mode the stream is often destroyed at the end of one sound
+ *In DirectSound mode it may be reused including at different sample rates.
  */
+
 STDMETHODIMP
 CMiniportWaveCyclicHDA::
 NewStream
@@ -907,7 +972,7 @@ NewStream
     IN      PUNKNOWN                    OuterUnknown,
     IN      POOL_TYPE                   PoolType,
     IN      ULONG                       Channel,
-    IN      BOOLEAN                     Capture,
+    IN      BOOLEAN                     isCapture,
     IN      PKSDATAFORMAT               DataFormat,
     OUT     PDMACHANNEL *               OutDmaChannel,
     OUT     PSERVICEGROUP *             OutServiceGroup
@@ -923,79 +988,46 @@ NewStream
     _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicHDA::NewStream]"));
 
     NTSTATUS ntStatus = STATUS_SUCCESS;
+	PDMACHANNEL dmaChannel = NULL;
+	PWAVEFORMATEX       waveFormat = PWAVEFORMATEX(DataFormat + 1);
 
     //
     // Make sure the hardware is not already in use.
+	// Get the required DMA channel if it's not already in use.
     //
-    if (Capture)
-    {
-        if (AllocatedCapture)
-        {
+    if (isCapture) {
+        if (AllocatedCapture){
             ntStatus = STATUS_INVALID_DEVICE_REQUEST;
-        }
-    }
-    else
-    {
-        if (AllocatedRender)
-        {
+        } else {
+			dmaChannel = DmaChannelCapture;
+		}
+    } else {
+        if (AllocatedRender) {
             ntStatus = STATUS_INVALID_DEVICE_REQUEST;
-        }
+        } else {
+			dmaChannel = DmaChannelRender;
+		}
     }
 
-    //
-    // Determine if the format is valid.
-    //
-    if (NT_SUCCESS(ntStatus))
-    {
-        ntStatus = ValidateFormat(DataFormat);
-    }
-
-    if(NT_SUCCESS(ntStatus))
-    {
-        // if we're trying to start a full-duplex stream.
-        if(AllocatedCapture || AllocatedRender)
-        {
-            // make sure the requested sampling rate is the
-            // same as the currently running one...
-            PWAVEFORMATEX waveFormat = PWAVEFORMATEX(DataFormat + 1);
-            if( SamplingFrequency != waveFormat->nSamplesPerSec )
-            {
-                // Bad format....
-                ntStatus = STATUS_INVALID_PARAMETER;
-            }
-        }
-    }
-
-    PDMACHANNEL    dmaChannel = NULL;
-    PWAVEFORMATEX       waveFormat = PWAVEFORMATEX(DataFormat + 1);
+	if (!NT_SUCCESS(ntStatus)){
+		return ntStatus;
+	}
 
     //
-    // Get the required DMA channel if it's not already in use.
+    // Determine if the data format is valid.
     //
-    if (NT_SUCCESS(ntStatus))
-    {
-        if (waveFormat->wBitsPerSample == 8)
-        {
-            if (! Allocated8Bit)
-            {
-                dmaChannel = DmaChannel;
-            }
-        }
-        else
-        {
-            if (! Allocated16Bit)
-            {
-                dmaChannel = DmaChannel;
-            }
-        }
-    }
 
-    if (! dmaChannel)
-    {
+    ntStatus = ValidateFormat(DataFormat);
+
+	if (!NT_SUCCESS(ntStatus)){
+		_DbgPrintF( DEBUGLVL_VERBOSE, 
+            ("Data format is invalid, stream not created") );
+		return ntStatus;
+	}
+    	
+    if (! dmaChannel) {
         ntStatus = STATUS_INVALID_DEVICE_REQUEST;
-    }
-    else
-    {
+    } else {
         //
         // Instantiate a stream.
         //
@@ -1011,29 +1043,20 @@ NewStream
                 (
                     this,
                     Channel,
-                    Capture,
+                    isCapture,
                     DataFormat,
                     dmaChannel
                 );
 
             if (NT_SUCCESS(ntStatus))
             {
-                if (Capture)
+                if (isCapture)
                 {
                     AllocatedCapture = TRUE;
                 }
                 else
                 {
                     AllocatedRender = TRUE;
-                }
-
-                if (waveFormat->wBitsPerSample == 8)
-                {
-                    Allocated8Bit = TRUE;
-                }
-                else
-                {
-                    Allocated16Bit = TRUE;
                 }
 
                 *OutStream = PMINIPORTWAVECYCLICSTREAM(stream);
@@ -1132,31 +1155,25 @@ CMiniportWaveCyclicStreamHDA::
     if (Miniport)
     {
         //
-        // Clear allocation flags in the miniport.
+        // Clear allocation flags in the miniport
+		// stop the hw streams (destroying their descriptors)
         //
-        if (Capture)
+        if (isCapture)
         {
             Miniport->AllocatedCapture = FALSE;
+			Miniport->AdapterCommon->hda_stop_stream(TRUE);
         }
         else
         {
             Miniport->AllocatedRender = FALSE;
+			Miniport->AdapterCommon->hda_stop_stream(FALSE);
         }
 
-        if (Format16Bit)
+        // If no streams remain active, stop polling the headphone jack
+        if (!Miniport->AllocatedCapture && !Miniport->AllocatedRender)
         {
-            Miniport->Allocated16Bit = FALSE;
+            Miniport->AdapterCommon->StopJackPolling();
         }
-        else
-        {
-            Miniport->Allocated8Bit = FALSE;
-        }
-		
-		//stop hw stream before destruction
-		//probably unnecessary since hw stream should have been stopped
-		//when it entered Pause state
-		//but just to be sure
-		Miniport->AdapterCommon->hda_stop_stream();
 
         Miniport->AdapterCommon->SaveMixerSettingsToRegistry();
         Miniport->Release();
@@ -1181,12 +1198,11 @@ Init
 {
 	NTSTATUS ntStatus = STATUS_SUCCESS;
     PAGED_CODE();
-
-    _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicStreamHDA::Init]"));
-
+	
+	_DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicStreamHDA::Init]"));
+	
     ASSERT(Miniport_);
     ASSERT(DataFormat);
-    ASSERT(NT_SUCCESS(Miniport_->ValidateFormat(DataFormat)));
     ASSERT(DmaChannel_);
 
     PWAVEFORMATEX waveFormat = PWAVEFORMATEX(DataFormat + 1);
@@ -1200,34 +1216,32 @@ Init
     DmaChannel = DmaChannel_;
     DmaChannel->AddRef();
 
-    Channel         = Channel_;
-    Capture         = Capture_;
-    FormatStereo    = (waveFormat->nChannels == 2);
-    Format16Bit     = (waveFormat->wBitsPerSample == 16);
-    State           = KSSTATE_STOP;
+    Channel				= Channel_;
+    isCapture			= Capture_;
+	
+	FormatDirty			  = TRUE;
 	StreamDescriptorValid = FALSE;
-    RestoreInputMixer = FALSE;
+    RestoreInputMixer     = FALSE;
+	State				  = KSSTATE_STOP;
 
-    KeWaitForSingleObject
-    (
-        &Miniport->SampleRateSync,
-        Executive,
-        KernelMode,
-        FALSE,
-        NULL
-    );
-    Miniport->SamplingFrequency = waveFormat->nSamplesPerSec;
-    KeReleaseMutex(&Miniport->SampleRateSync,FALSE);
+	//setFormat will set the stream format to match the DataFormat
+	//so we don't set it here
+	FormatSampleRate	= 0;
+    FormatChannels		= 0;
+    FormatBitDepth		= 0;
+	BdlEntries			= 0;	
+	
+	/* even if this format setting fails,
+	 we need to return success from this function
+	 or the DmaChannel will get deleted.
+	 TODO: figure out a better way
+	 */
+	SetFormat( DataFormat );
 
-	if(NT_SUCCESS(ntStatus)){
-			//if everything is ok, set up the stream
-			ntStatus = Miniport->AdapterCommon->hda_setup_stream_descriptor(DmaChannel);
-			if (NT_SUCCESS(ntStatus)) {
-				StreamDescriptorValid = TRUE;
-			}
+	// Start jack polling on stream setup rather than during driver install
+	if (Miniport && Miniport->AdapterCommon) {
+		Miniport->AdapterCommon->StartJackPolling();
 	}
-    
-    SetFormat( DataFormat );
 
     return ntStatus;
 }
@@ -1251,10 +1265,24 @@ SetNotificationFreq
     _DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicStreamHDA::SetNotificationFreq]"));
 
     Miniport->NotificationInterval = Interval;
-    *FramingSize = 
-        (1 << (FormatStereo + Format16Bit)) * 
-            Miniport->SamplingFrequency * Interval / 1000;
 
+	ULONG bytes_per_bit_depth = ((FormatBitDepth <= 8) ? 1 
+		: (FormatBitDepth <= 16) ? 2 
+		: (FormatBitDepth <= 32) ? 4 
+		: 8
+		);
+
+	ULONG target_chunk_bytes = FormatChannels * bytes_per_bit_depth
+            * FormatSampleRate * Interval / 1000;
+	DOUT(DBG_ERROR, ("target chunk bytes %d", target_chunk_bytes));
+
+	//write frame size to out pointer
+    *FramingSize = target_chunk_bytes;
+	
+	//Alignment to actual chunk sizes is not needed. the notification method can deal with
+	//up to 2x slop on the actual vs requested rate of interrupts
+
+	//we could recalculate the actual interval in terms of our aligned chunk sizes but it is not used
     return Miniport->NotificationInterval;
 }
 
@@ -1278,50 +1306,71 @@ SetFormat
 
     NTSTATUS ntStatus = STATUS_INVALID_DEVICE_REQUEST;
 
-    if(State != KSSTATE_RUN)
+	//TODO: i made another arrow antipattern
+
+    if(State != KSSTATE_RUN) //can't change format while stream is running
     {
         ntStatus = Miniport->ValidateFormat(Format);
     
         PWAVEFORMATEX waveFormat = PWAVEFORMATEX(Format + 1);
-
-        KeWaitForSingleObject
-        (
-            &Miniport->SampleRateSync,
-            Executive,
-            KernelMode,
-            FALSE,
-            NULL
-        );
-    
-        // check for full-duplex stuff
-        if( NT_SUCCESS(ntStatus)
-            && Miniport->AllocatedCapture
-            && Miniport->AllocatedRender
-        )
-        {
-            // no new formats.... bad...
-            if( Miniport->SamplingFrequency != waveFormat->nSamplesPerSec )
-            {
-                // Bad format....
-                ntStatus = STATUS_INVALID_PARAMETER;
-            }
-        }
-    
-        // TODO:  Validate sample size.
     
         if (NT_SUCCESS(ntStatus))
         {
             PWAVEFORMATEX waveFormat = PWAVEFORMATEX(Format + 1);
-
-            Miniport->SamplingFrequency = waveFormat->nSamplesPerSec;   
-
-            _DbgPrintF(DEBUGLVL_VERBOSE,("  SampleRate: %d",waveFormat->nSamplesPerSec));
 			
-			//don't actually set the sample rate on the controller, this is done right when going into Run
-			//Miniport->AdapterCommon->ProgramSampleRate(Miniport->SamplingFrequency);
-        }
+			// keep previous BDL if it is valid & same sample rate etc. 
+			BOOLEAN formatChanged = 
+				   (FormatSampleRate != waveFormat->nSamplesPerSec) 
+				|| (FormatBitDepth != waveFormat->wBitsPerSample) 
+				|| (FormatChannels != waveFormat->nChannels);
 
-        KeReleaseMutex(&Miniport->SampleRateSync,FALSE);
+			if (formatChanged) {
+				FormatDirty = TRUE;
+			}
+			
+            _DbgPrintF(DEBUGLVL_VERBOSE,("  %d hz %d bit %d ch",
+				waveFormat->nSamplesPerSec,
+				waveFormat->wBitsPerSample,
+				waveFormat->nChannels));
+			
+			if (FormatDirty) {
+
+				//set up the BDL
+
+				BdlEntries = Miniport->AdapterCommon->hda_setup_bdl(
+						DmaChannel,
+						isCapture,
+						waveFormat->nSamplesPerSec,
+						waveFormat->wBitsPerSample,
+						waveFormat->nChannels,
+						Miniport->NotificationInterval //probably 10 ms
+						);
+
+				if (BdlEntries) {				
+
+					ntStatus = Miniport->AdapterCommon->ProgramDataFormat(
+						waveFormat->nSamplesPerSec,
+						waveFormat->nChannels,
+						waveFormat->wBitsPerSample,
+						isCapture);	
+
+					if (NT_SUCCESS(ntStatus)) {
+						FormatDirty = FALSE;
+						FormatSampleRate = waveFormat->nSamplesPerSec;
+						FormatBitDepth = waveFormat->wBitsPerSample;
+						FormatChannels = waveFormat->nChannels;
+
+						//invalidate any previous stream descriptor
+						StreamDescriptorValid = FALSE;
+
+						ntStatus = STATUS_SUCCESS;
+					}
+
+				} else {
+					ntStatus = STATUS_UNSUCCESSFUL;
+				}
+			}			
+        }
     }
 
     return ntStatus;
@@ -1345,25 +1394,22 @@ GetPosition
 
 	ASSERT(Position);
 
-    if (DmaChannel)
-    {
-		if (State == KSSTATE_RUN){
+    if (DmaChannel) {
+		if (State == KSSTATE_RUN) {
 			//bias the stream position forward when in Run mode
 			//to account for the DMA engine block size and the codec's buffer.
 			//or don't? may be causing a wraparound problem starting short sounds in the last ~4k of the buffer
-			*Position = (Miniport->AdapterCommon->hda_get_actual_stream_position() //+ 128 + 16 
-				)
-				% DmaChannel->BufferSize()
+			*Position = (Miniport->AdapterCommon->hda_get_actual_stream_position( isCapture ) //+ 128 + 16 
+				) % DmaChannel->BufferSize()
 				; 
 		}
 		else {
-			*Position = Miniport->AdapterCommon->hda_get_actual_stream_position()
+			*Position = Miniport->AdapterCommon->hda_get_actual_stream_position( isCapture )
 				% DmaChannel->BufferSize()
 				;
 		}
     }
-    else
-    {
+    else {
         *Position = 0;
     }
 
@@ -1392,10 +1438,17 @@ Return:
 
 {   
 	_DbgPrintF(DEBUGLVL_VERBOSE,("[CMiniportWaveCyclicStreamHDA::NormalizePhysicalPosition] %d", PhysicalPosition));
+
+	ULONG bytes_per_bit_depth = ((FormatBitDepth <= 8) ? 1 
+		: (FormatBitDepth <= 16) ? 2 
+		: (FormatBitDepth <= 32) ? 4 
+		: 8
+		);
+
     *PhysicalPosition =
-            (_100NS_UNITS_PER_SECOND / 
-                (1 << (FormatStereo + Format16Bit)) * *PhysicalPosition) / 
-                    Miniport->SamplingFrequency;
+            ( _100NS_UNITS_PER_SECOND / 
+                (bytes_per_bit_depth * FormatChannels) * *PhysicalPosition) / 
+                    FormatSampleRate;
     return STATUS_SUCCESS;
 }
     
@@ -1405,120 +1458,165 @@ Return:
  * CMiniportWaveCyclicStreamHDA::SetState()
  *****************************************************************************
  * Sets the state of the channel
- */
-STDMETHODIMP
-CMiniportWaveCyclicStreamHDA::
-SetState
-(
-    IN      KSSTATE     NewState
-)
-{
-	/* States always progress in in the order of:
-	DmaChannel created -> KSSTATE_STOP -> KSSTATE_ACQUIRE -> KSSTATE_PAUSE -> KSSTATE_RUN (Playing)
-	(Playing) KSSTATE_RUN -> KSSTATE_PAUSE -> KSSTATE_ACQUIRE -> KSSTATE_STOP -> DmaChannel Destroyed
-	*/
 
+ States always progress in in the order of:
+ DmaChannel created -> KSSTATE_STOP -> KSSTATE_ACQUIRE -> KSSTATE_PAUSE -> KSSTATE_RUN (Playing)
+ (Playing) KSSTATE_RUN -> KSSTATE_PAUSE -> KSSTATE_ACQUIRE -> KSSTATE_STOP -> DmaChannel Destroyed
+
+ The KMixer will often take the stream up to Pause and then back down again
+ as a dry-run before playing sound. Especially if audio acceleration is off.
+*/
+
+
+STDMETHODIMP
+CMiniportWaveCyclicStreamHDA::SetState (IN KSSTATE NewState){
     PAGED_CODE();
 
     _DbgPrintF(DEBUGLVL_TERSE,("CMiniportWaveCyclicStreamHDA[%p]::SetState(%d)", this, NewState));
 
     NTSTATUS ntStatus = STATUS_SUCCESS;
 
-    //
-    // The acquire state is not distinguishable from the pause state for our
-    // purposes.
-    //
-    if (NewState == KSSTATE_ACQUIRE)
-    {
-        NewState = KSSTATE_PAUSE;
-    }
+	//validations
+	if (! DmaChannel) {
+		_DbgPrintF(DEBUGLVL_TERSE,("no dma channel"));
+        return STATUS_INVALID_DEVICE_REQUEST;
+    } else if (!DmaChannel->BufferSize()) {
+		_DbgPrintF(DEBUGLVL_TERSE,("no dma buffer"));
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
 
-    if (State != NewState) {
-        switch (NewState)
-        {
+    if (State == NewState) {
+		return ntStatus;
+	}
+
+    switch (NewState) {
+		
+		case KSSTATE_STOP:
+			
+			//StreamDescriptorValid = FALSE;
+			// don't need to silence if we already did that in Pause.
+            //Silence(DmaChannel->SystemAddress(), DmaChannel->BufferSize());
+			//stream descriptor will be destroyed when the WaveCyclicStream is.
+
+            break;
+
+		case KSSTATE_ACQUIRE:
+
+			break;
+
         case KSSTATE_PAUSE:
-            if (State == KSSTATE_RUN) {
 
-				BOOLEAN recreateDescriptor = FALSE;
+            if (State == KSSTATE_RUN) { 
+				
+				//Run -> Pause 
 
-                if (DmaChannel) {
-                    ULONG bufferSize = DmaChannel->BufferSize();
-                    ULONG position = bufferSize ?
-                        (Miniport->AdapterCommon->hda_get_actual_stream_position() % bufferSize) :
+                ULONG bufferSize = DmaChannel->BufferSize();
+                ULONG position = bufferSize ?
+                        (Miniport->AdapterCommon->hda_get_actual_stream_position( isCapture ) % bufferSize) :
                         0;
 
-                    // If playback pauses with the hardware pointer in the
-                    // final 20% of the cyclic buffer, reset the stream and
-                    // rebuild the descriptor now.  Doing this work while
-                    // entering Pause keeps the later transition back to Run
-                    // lightweight enough for short system sounds.
-                    recreateDescriptor = (!bufferSize ||
-                        (position >= (bufferSize - (bufferSize / 5))));
-                }
+                // If playback pauses with the hardware pointer in the
+                // final 20% of the cyclic buffer, reset the stream and
+                // rebuild the descriptor now.  Doing this work while
+                // entering Pause keeps the later transition back to Run
+                // lightweight enough for short system sounds.
 
+                BOOLEAN recreateDescriptor = (!StreamDescriptorValid ||
+						(position >= (bufferSize - (bufferSize / 5))));
+                
                 if (recreateDescriptor) {
-                    ntStatus = Miniport->AdapterCommon->hda_stop_stream();
+					
+					//StopStream is the only way to reset the hardware pointer
+					//but it also clears the descriptor.
+                    ntStatus = Miniport->AdapterCommon->hda_stop_stream(isCapture);
+
                     StreamDescriptorValid = FALSE;
 
-                    if (NT_SUCCESS(ntStatus) && DmaChannel) {
-                        ntStatus = Miniport->AdapterCommon->hda_setup_stream_descriptor(DmaChannel);
-                        if (NT_SUCCESS(ntStatus)) {
-                            StreamDescriptorValid = TRUE;
-                        }
+					if (!NT_SUCCESS(ntStatus)) {
+                        break;
                     }
+					
+					//reset the data format
+					//descriptor loses this on a reset
+					ntStatus = Miniport->AdapterCommon->ProgramDataFormat(
+						FormatSampleRate,
+						FormatChannels,
+						FormatBitDepth,
+						isCapture);
+
+					if (!NT_SUCCESS(ntStatus)) {
+                        break;
+                    }
+
+                    ntStatus = Miniport->AdapterCommon->hda_setup_stream_descriptor(
+						DmaChannel,	BdlEntries,	isCapture);
 
                     if (!NT_SUCCESS(ntStatus)) {
                         break;
                     }
+
+					StreamDescriptorValid = TRUE;
+
                 } else {
-                    // Stop DMA but keep the programmed descriptor when the
-                    // pointer is safely away from the buffer wrap point.
-                    Miniport->AdapterCommon->hda_stop_sound();
+                    // Stop DMA but keep the programmed descriptor
+					// (and write pointer nonzero)
+					// when the pointer is safely away from the buffer wrap point.
+                    Miniport->AdapterCommon->hda_stop_sound(isCapture);
                 }
-            } else if (DmaChannel && !StreamDescriptorValid) {
-                ntStatus = Miniport->AdapterCommon->hda_setup_stream_descriptor(DmaChannel);
-                if (NT_SUCCESS(ntStatus)) {				
-                    StreamDescriptorValid = TRUE;					
-                } else {
+
+				// clear out the buffer
+				// does anything expect us to keep buffer contents in Pause?
+				// if we don't clear it then there's trouble
+				// with system sounds while media is paused...
+                Silence(DmaChannel->SystemAddress(), DmaChannel->BufferSize());
+
+            } else {
+
+				// Acquire -> Pause 
+
+			}
+
+            break;
+
+        case KSSTATE_RUN: 
+			
+			// Pause -> Run
+
+			// create stream descriptor
+			// if it was invalidated by a change while in Pause
+			
+			if (!StreamDescriptorValid) {
+
+				ntStatus = Miniport->AdapterCommon->ProgramDataFormat(
+					FormatSampleRate,
+					FormatChannels,
+					FormatBitDepth,
+					isCapture);
+
+				if (!NT_SUCCESS(ntStatus)) {
                     break;
                 }
-            }
 
+				ntStatus = Miniport->AdapterCommon->hda_setup_stream_descriptor(
+					DmaChannel, BdlEntries, isCapture);
 
-            break;
-
-        case KSSTATE_RUN:
-            {    
-				if (DmaChannel) {
-					Miniport->AdapterCommon->ProgramSampleRate(Miniport->SamplingFrequency);
-				}
-                // Start DMA.
-				Miniport->AdapterCommon->hda_start_sound();
-            }
-            break;
-
-        case KSSTATE_STOP:
-			/*
-			if (StreamDescriptorValid) {
-                ntStatus = Miniport->AdapterCommon->hda_stop_stream();
-                if (NT_SUCCESS(ntStatus)) {
-                    StreamDescriptorValid = FALSE;
+                if (!NT_SUCCESS(ntStatus)) {
+                    break;
                 }
-            }
-			*/
 
-			if (DmaChannel) {
-                Silence(DmaChannel->SystemAddress(), DmaChannel->BufferSize());
-            }
+				StreamDescriptorValid = TRUE;
+			}
 
+			// Start DMA.
+			Miniport->AdapterCommon->hda_start_sound(isCapture);
+                      
             break;
-        }
-
-        State = NewState;
     }
 
+    State = NewState;  
     return ntStatus;
 }
+
 
 #pragma code_seg()
 
@@ -1535,5 +1633,5 @@ Silence
     IN      ULONG   ByteCount
 )
 {
-    RtlFillMemory(Buffer,ByteCount,Format16Bit ? 0 : 0x7f);
+    RtlFillMemory(Buffer,ByteCount, (FormatBitDepth > 8) ? 0 : 0x7f);
 }
